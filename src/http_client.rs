@@ -59,6 +59,9 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> ProxyRespo
         timeout_ms: Some(timeout),
     };
 
+    let task_title = format!("RestfulBox: {} {}", req.method, url);
+    let _task = host::begin_task(&task_title, true);
+
     let start = std::time::Instant::now();
     match host::fetch(&http_req) {
         Ok(resp) => {
@@ -114,6 +117,7 @@ pub(crate) fn format_fetch_error(err: &Error, url: &str) -> (String, bool) {
                 )
             }
         }
+        Error::Cancelled => ("请求已取消".into(), false),
         other => (format!("请求失败: {other}"), false),
     }
 }

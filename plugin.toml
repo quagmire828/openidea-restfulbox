@@ -1,11 +1,11 @@
 id = "yunmx.restfulbox"
 name = "RestfulBox"
-version = "0.1.6"
+version = "0.1.7"
 description = "RestfulBox for OpenIDEA：右侧模块接口树与内置 HTTP 调试客户端 + 随处搜索「接口」Tab（支持 Spring MVC / OpenFeign / JAX-RS、注释提取与多环境调试）。"
 authors = ["yunmx"]
 homepage = "https://github.com/yunmx/openidea-restfulbox"
 license = "Apache-2.0"
-change-notes = "0.1.6 — 大型项目分批扫描、按需 DTO 解析与保存增量更新，解决超多文件仓库触发 OpenIDEA 50 亿 WASM fuel 预算崩溃问题；优先识别 local profile 的 port 与 context-path。"
+change-notes = "0.1.7 — 发送 HTTP 请求和同步接口时启用 OpenIDEA 后台 Task（host::begin_task），将单次请求超时上限从默认 5 秒（约 4.75 秒）提升至 60 秒，并支持在状态栏取消慢请求。"
 categories = ["frameworks", "tools"]
 engines.openidea = "^1.22"
 wasm = "dist/plugin.wasm"

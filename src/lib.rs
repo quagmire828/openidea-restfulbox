@@ -81,7 +81,7 @@ impl RestfulBox {
     fn request_timeout_ms() -> u32 {
         host::setting_number("requestTimeoutMs")
             .map(|n| n.clamp(1000.0, 120_000.0) as u32)
-            .unwrap_or(30_000)
+            .unwrap_or(60_000)
     }
 
     fn project_name_of(root: &str) -> String {
@@ -786,6 +786,7 @@ impl Views for RestfulBox {
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(&scan.project_name);
+                    let _task = host::begin_task("RestfulBox: 同步接口文档", true);
                     let resp = execute_sync(
                         &scan.endpoints,
                         project_name,

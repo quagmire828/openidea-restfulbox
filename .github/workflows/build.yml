@@ -29,16 +29,22 @@ jobs:
           cp target/wasm32-wasip2/release/openidea_restfulbox.wasm dist/plugin.wasm
 
       - name: Install openidea-plugin CLI
-        run: cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.60 ide-host --bin openidea-plugin
+        run: |
+          curl -fsSL https://github.com/l0ng-ai/openidea/releases/download/v0.1.60/openidea-plugin-linux-x86_64.gz | gunzip > /tmp/openidea-plugin
+          chmod +x /tmp/openidea-plugin
+          sudo mv /tmp/openidea-plugin /usr/local/bin/openidea-plugin
+          openidea-plugin --version || true
 
       - name: Check and pack .oiplugin
         run: |
+          VERSION=$(grep '^version' plugin.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          mkdir -p dist/out
           openidea-plugin check .
-          openidea-plugin pack . --out dist/yunmx.restfulbox-0.1.6.oiplugin
+          openidea-plugin pack . --out "dist/out/yunmx.restfulbox-${VERSION}.oiplugin"
 
       - name: Upload .oiplugin artifact
         uses: actions/upload-artifact@v4
         with:
           name: restfulbox-oiplugin
-          path: dist/yunmx.restfulbox-0.1.6.oiplugin
+          path: dist/out/yunmx.restfulbox-*.oiplugin
           if-no-files-found: error

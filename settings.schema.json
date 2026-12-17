@@ -20,7 +20,8 @@
     "requestTimeoutMs": {
       "type": "integer",
       "title": "请求超时时间 (ms)",
-      "default": 30000
+      "default": 60000,
+      "description": "单次 HTTP 请求超时毫秒数（OpenIDEA 后台任务沙箱单次最长支持 60000 ms）。"
     }
   }
 }
