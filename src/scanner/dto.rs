@@ -5,21 +5,21 @@ use super::{
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
-pub(super) struct DtoField {
+pub(crate) struct DtoField {
     pub name: String,
     pub type_name: String,
     pub comment: String,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct ImportContext {
+pub(crate) struct ImportContext {
     pub package: String,
     pub explicit: HashMap<String, String>,
     pub wildcards: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct DtoClass {
+pub(crate) struct DtoClass {
     pub imports: ImportContext,
     pub super_name: Option<String>,
     pub fields: Vec<DtoField>,

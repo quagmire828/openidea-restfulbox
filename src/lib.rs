@@ -1206,7 +1206,7 @@ public class CallBlacklistSetController {
         );
         host.add_file(
             "/big/src/main/java/com/demo/dto/OrderReq.java",
-            "package com.demo.dto;\npublic class OrderReq { private String orderNo; private Integer qty; }\n",
+            "package com.demo.dto;\npublic class OrderReq {\n    private String orderNo;\n    private Integer qty;\n}\n",
         );
         host.add_file(
             "/big/src/main/java/com/demo/controller/OrderController.java",
