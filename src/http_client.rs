@@ -1,17 +1,30 @@
 use openidea_plugin::{Error, HttpRequest, host};
 use serde::{Deserialize, Serialize};
 
-/// Maximum response body bytes kept for WebView preview.
+/// Maximum response body bytes kept for WebView inline preview.
 /// OpenIDEA limits `post_view_message` to 8 MiB, and JSON escaping can expand
-/// strings (e.g. quotes/newlines/unicode), so 2 MiB stays safely under the cap
+/// strings (quotes/newlines/unicode), so 2 MiB stays safely under the cap
 /// while keeping DOM rendering responsive.
 const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum response bytes retained in memory for exporting via `openidea.saveFile`
+/// (OpenIDEA's `plugin_web_save_file` caps files at 64 MiB).
+const MAX_EXPORT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound for draining oversized responses to compute total size before closing.
 const MAX_DRAIN_BYTES: usize = 128 * 1024 * 1024;
 /// Per-read chunk size (host caps each read at 1 MiB).
 const STREAM_CHUNK_BYTES: u32 = 512 * 1024;
 /// Per-read poll window so cancellation and progress updates stay responsive.
 const STREAM_READ_SLICE_MS: u32 = 5_000;
+/// Raw bytes sent per export chunk to the WebView (2 MiB -> ~2.67 MiB base64, safely < 8 MiB).
+pub const EXPORT_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct CachedResponseExport {
+    pub seq: u64,
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub complete: bool,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,25 +49,40 @@ pub struct ProxyResponse {
     pub body: String,
     pub elapsed_ms: u64,
     pub size_bytes: usize,
+    pub truncated: bool,
+    pub can_export: bool,
+    pub export_capped: bool,
+    pub export_filename: String,
     pub error: Option<String>,
     pub needs_settings_hint: bool,
 }
 
-pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> ProxyResponse {
+fn error_response(seq: u64, elapsed_ms: u64, size_bytes: usize, msg: String, needs_settings_hint: bool) -> ProxyResponse {
+    ProxyResponse {
+        op: "httpResponse",
+        seq,
+        ok: false,
+        status: 0,
+        headers: vec![],
+        body: String::new(),
+        elapsed_ms,
+        size_bytes,
+        truncated: false,
+        can_export: false,
+        export_capped: false,
+        export_filename: String::new(),
+        error: Some(msg),
+        needs_settings_hint,
+    }
+}
+
+pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> (ProxyResponse, Option<CachedResponseExport>) {
     let url = req.url.trim().to_owned();
     if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
-        return ProxyResponse {
-            op: "httpResponse",
-            seq: req.seq,
-            ok: false,
-            status: 0,
-            headers: vec![],
-            body: String::new(),
-            elapsed_ms: 0,
-            size_bytes: 0,
-            error: Some("请输入以 http:// 或 https:// 开头的完整 URL".into()),
-            needs_settings_hint: false,
-        };
+        return (
+            error_response(req.seq, 0, 0, "请输入以 http:// 或 https:// 开头的完整 URL".into(), false),
+            None,
+        );
     }
 
     let timeout = req.timeout_ms.unwrap_or(default_timeout_ms).clamp(1000, 120_000);
@@ -80,24 +108,13 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> ProxyRespo
         Err(err) => {
             let elapsed_ms = start.elapsed().as_millis() as u64;
             let (msg, needs_settings) = format_fetch_error(&err, &url);
-            return ProxyResponse {
-                op: "httpResponse",
-                seq: req.seq,
-                ok: false,
-                status: 0,
-                headers: vec![],
-                body: String::new(),
-                elapsed_ms,
-                size_bytes: 0,
-                error: Some(msg),
-                needs_settings_hint: needs_settings,
-            };
+            return (error_response(req.seq, elapsed_ms, 0, msg, needs_settings), None);
         }
     };
 
     let status = stream.status();
     let headers = stream.headers();
-    let mut preview: Vec<u8> = Vec::new();
+    let mut raw_bytes: Vec<u8> = Vec::new();
     let mut total_bytes: usize = 0;
     let mut hit_drain_cap = false;
 
@@ -105,35 +122,16 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> ProxyRespo
         if task.is_cancelled() {
             stream.close();
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            return ProxyResponse {
-                op: "httpResponse",
-                seq: req.seq,
-                ok: false,
-                status: 0,
-                headers: vec![],
-                body: String::new(),
-                elapsed_ms,
-                size_bytes: total_bytes,
-                error: Some("请求已取消".into()),
-                needs_settings_hint: false,
-            };
+            return (error_response(req.seq, elapsed_ms, total_bytes, "请求已取消".into(), false), None);
         }
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         if elapsed_ms >= u64::from(timeout) {
             stream.close();
-            return ProxyResponse {
-                op: "httpResponse",
-                seq: req.seq,
-                ok: false,
-                status: 0,
-                headers: vec![],
-                body: String::new(),
-                elapsed_ms,
-                size_bytes: total_bytes,
-                error: Some(format!("读取响应体超时 ({elapsed_ms} ms)")),
-                needs_settings_hint: false,
-            };
+            return (
+                error_response(req.seq, elapsed_ms, total_bytes, format!("读取响应体超时 ({elapsed_ms} ms)"), false),
+                None,
+            );
         }
 
         let remaining_ms = (u64::from(timeout) - elapsed_ms).min(u64::from(STREAM_READ_SLICE_MS)) as u32;
@@ -141,9 +139,9 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> ProxyRespo
             Ok(chunk) => {
                 if !chunk.bytes.is_empty() {
                     total_bytes = total_bytes.saturating_add(chunk.bytes.len());
-                    if preview.len() < MAX_PREVIEW_BYTES {
-                        let keep = (MAX_PREVIEW_BYTES - preview.len()).min(chunk.bytes.len());
-                        preview.extend_from_slice(&chunk.bytes[..keep]);
+                    if raw_bytes.len() < MAX_EXPORT_CACHE_BYTES {
+                        let keep = (MAX_EXPORT_CACHE_BYTES - raw_bytes.len()).min(chunk.bytes.len());
+                        raw_bytes.extend_from_slice(&chunk.bytes[..keep]);
                     }
                     let mb = total_bytes as f64 / (1024.0 * 1024.0);
                     task.report(0, None, Some(&format!("已接收 {mb:.2} MiB")));
@@ -161,26 +159,31 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> ProxyRespo
                 stream.close();
                 let elapsed_ms = start.elapsed().as_millis() as u64;
                 let (msg, needs_settings) = format_fetch_error(&err, &url);
-                return ProxyResponse {
-                    op: "httpResponse",
-                    seq: req.seq,
-                    ok: false,
-                    status: 0,
-                    headers: vec![],
-                    body: String::new(),
-                    elapsed_ms,
-                    size_bytes: total_bytes,
-                    error: Some(msg),
-                    needs_settings_hint: needs_settings,
-                };
+                return (error_response(req.seq, elapsed_ms, total_bytes, msg, needs_settings), None);
             }
         }
     }
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    let body = format_preview_body(&preview, total_bytes, hit_drain_cap);
+    let preview_len = raw_bytes.len().min(MAX_PREVIEW_BYTES);
+    let truncated = total_bytes > preview_len || hit_drain_cap;
+    let export_capped = total_bytes > raw_bytes.len() || hit_drain_cap;
+    let export_filename = suggest_export_filename(&url, &headers);
+    let body = format_preview_body(&raw_bytes[..preview_len], total_bytes, hit_drain_cap);
+    let can_export = !raw_bytes.is_empty();
 
-    ProxyResponse {
+    let cached_export = if can_export {
+        Some(CachedResponseExport {
+            seq: req.seq,
+            filename: export_filename.clone(),
+            bytes: raw_bytes,
+            complete: !export_capped,
+        })
+    } else {
+        None
+    };
+
+    let resp = ProxyResponse {
         op: "httpResponse",
         seq: req.seq,
         ok: status < 400,
@@ -189,9 +192,85 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> ProxyRespo
         body,
         elapsed_ms,
         size_bytes: total_bytes,
+        truncated,
+        can_export,
+        export_capped,
+        export_filename,
         error: None,
         needs_settings_hint: false,
+    };
+    (resp, cached_export)
+}
+
+pub(crate) fn suggest_export_filename(url: &str, headers: &[(String, String)]) -> String {
+    let ct = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let ext = if ct.contains("json") {
+        "json"
+    } else if ct.contains("xml") {
+        "xml"
+    } else if ct.contains("html") {
+        "html"
+    } else if ct.contains("csv") {
+        "csv"
+    } else if ct.contains("spreadsheetml") || ct.contains("ms-excel") {
+        "xlsx"
+    } else if ct.contains("pdf") {
+        "pdf"
+    } else if ct.contains("zip") {
+        "zip"
+    } else if ct.contains("octet-stream") {
+        "bin"
+    } else {
+        "txt"
+    };
+
+    let without_query = url.split('?').next().unwrap_or(url);
+    let path_part = without_query
+        .split_once("://")
+        .map(|(_, rest)| rest.split_once('/').map(|(_, p)| p).unwrap_or(""))
+        .unwrap_or(without_query);
+
+    let segments: Vec<&str> = path_part
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let tail = if segments.len() >= 2 {
+        format!("{}-{}", segments[segments.len() - 2], segments[segments.len() - 1])
+    } else if let Some(last) = segments.last() {
+        (*last).to_owned()
+    } else {
+        "response".to_owned()
+    };
+
+    let sanitized: String = tail
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    let stem = sanitized.trim_matches('_');
+    let stem = if stem.is_empty() { "response" } else { stem };
+    format!("{stem}-response.{ext}")
+}
+
+pub(crate) fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] as char } else { '=' });
     }
+    out
 }
 
 pub(crate) fn format_preview_body(preview: &[u8], total_bytes: usize, hit_drain_cap: bool) -> String {
@@ -211,7 +290,7 @@ pub(crate) fn format_preview_body(preview: &[u8], total_bytes: usize, hit_drain_
             format!("{total_mb:.2} MiB")
         };
         text.push_str(&format!(
-            "\n\n/* [RestfulBox] 响应体过大（总计 {total_label}），为避免面板卡顿已仅展示前 {preview_mb:.2} MiB。建议为列表接口传入分页参数（如 pageNum/pageSize）。 */"
+            "\n\n/* [RestfulBox] 响应体过大（总计 {total_label}），为避免面板卡顿已仅展示前 {preview_mb:.2} MiB。可点击上方「导出完整响应」保存到本地查看。 */"
         ));
     }
     text
@@ -264,12 +343,26 @@ mod tests {
     #[test]
     fn preview_truncation_preserves_utf8_boundary_and_adds_notice() {
         let mut raw = "你好世界hello".as_bytes().to_vec();
-        // Cut in the middle of the last Chinese char '界' (3 bytes: e7 95 8c)
         let cut = "你好世".as_bytes().len() + 2;
         raw.truncate(cut);
         let out = format_preview_body(&raw, 20 * 1024 * 1024, false);
         assert!(out.starts_with("你好世\n\n/* [RestfulBox]"));
         assert!(!out.contains('\u{FFFD}'));
         assert!(out.contains("20.00 MiB"));
+    }
+
+    #[test]
+    fn base64_and_filename_helpers_work() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        let headers = vec![("Content-Type".into(), "application/json;charset=UTF-8".into())];
+        assert_eq!(
+            suggest_export_filename("http://localhost:8081/scm-service-web/v1/agreementCost/list?a=1", &headers),
+            "agreementCost-list-response.json"
+        );
     }
 }

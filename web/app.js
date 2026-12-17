@@ -298,6 +298,8 @@
     el("btn-send").textContent = "Sending...";
     switchTab("response");
     el("resp-settings-banner").classList.add("hidden");
+    const truncBanner = el("resp-truncated-banner");
+    if (truncBanner) truncBanner.classList.add("hidden");
     el("resp-output").textContent = "正在请求...";
 
     if (cfg.saveHistory !== false) {
@@ -326,7 +328,113 @@
     });
   }
 
+  let responseExportJob = null;
+
+  function formatByteSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+    return `${n} B`;
+  }
+
+  function decodeBase64ToBytes(b64) {
+    if (!b64) return new Uint8Array(0);
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function setExportButtonsBusy(busy, label) {
+    const btnFull = el("btn-export-full-resp");
+    const btnToolbar = el("btn-export-resp");
+    if (btnFull) {
+      btnFull.disabled = busy;
+      btnFull.textContent = busy ? label || "导出中..." : "导出完整响应";
+    }
+    if (btnToolbar) {
+      btnToolbar.disabled = busy;
+      btnToolbar.textContent = busy ? "导出中..." : "导出";
+    }
+  }
+
+  function startExportResponse() {
+    const resp = state.lastResponse;
+    if (!resp || !resp.canExport) {
+      showToast("当前没有可导出的响应内容");
+      return;
+    }
+    if (!window.openidea || !window.openidea.saveFile) {
+      showToast("当前 OpenIDEA 版本不支持文件导出对话框");
+      return;
+    }
+    const filename = resp.exportFilename || "response.json";
+    if (!resp.truncated && typeof resp.body === "string") {
+      setExportButtonsBusy(true, "保存中...");
+      Promise.resolve(window.openidea.saveFile({ name: filename, data: resp.body }))
+        .then((savedPath) => {
+          if (savedPath) showToast(`已导出响应: ${savedPath}`);
+        })
+        .catch((err) => showToast(`导出失败: ${err}`))
+        .finally(() => setExportButtonsBusy(false));
+      return;
+    }
+
+    responseExportJob = {
+      seq: resp.seq,
+      filename,
+      chunks: [],
+      received: 0,
+      total: resp.sizeBytes || 0,
+    };
+    setExportButtonsBusy(true, "导出中...");
+    post({ op: "exportResponseChunk", seq: resp.seq, offset: 0 });
+  }
+
+  function handleResponseExportChunk(msg) {
+    if (!responseExportJob || (msg.seq && msg.seq !== responseExportJob.seq)) return;
+    if (!msg.ok) {
+      responseExportJob = null;
+      setExportButtonsBusy(false);
+      showToast(msg.error || "导出响应失败");
+      return;
+    }
+    const chunkBytes = decodeBase64ToBytes(msg.chunkBase64 || "");
+    responseExportJob.chunks.push(chunkBytes);
+    responseExportJob.received += chunkBytes.length;
+    if (msg.filename) responseExportJob.filename = msg.filename;
+    const total = Number(msg.totalBytes || responseExportJob.total || responseExportJob.received);
+    const pct = total > 0 ? Math.min(99, Math.round((responseExportJob.received * 100) / total)) : 0;
+    setExportButtonsBusy(true, `导出中 ${pct}%`);
+
+    if (!msg.done) {
+      post({ op: "exportResponseChunk", seq: responseExportJob.seq, offset: msg.nextOffset });
+      return;
+    }
+
+    const job = responseExportJob;
+    responseExportJob = null;
+    const merged = new Uint8Array(job.received);
+    let pos = 0;
+    for (const part of job.chunks) {
+      merged.set(part, pos);
+      pos += part.length;
+    }
+    setExportButtonsBusy(true, "等待保存...");
+    Promise.resolve(window.openidea.saveFile({ name: job.filename, data: merged }))
+      .then((savedPath) => {
+        if (savedPath) {
+          const suffix = msg.complete === false ? "（超过 64 MiB，已保存前 64 MiB）" : "";
+          showToast(`已导出: ${savedPath}${suffix}`);
+        }
+      })
+      .catch((err) => showToast(`导出失败: ${err}`))
+      .finally(() => setExportButtonsBusy(false));
+  }
+
   function renderResponse(resp) {
+    responseExportJob = null;
+    setExportButtonsBusy(false);
     el("btn-send").disabled = false;
     el("btn-send").textContent = "Send";
     state.lastResponse = resp;
@@ -348,13 +456,28 @@
     }
 
     el("resp-time").textContent = `${resp.elapsedMs || 0} ms`;
-    el("resp-size").textContent = `${resp.sizeBytes || 0} B`;
+    el("resp-size").textContent = formatByteSize(resp.sizeBytes || 0);
+
+    const exportBtn = el("btn-export-resp");
+    if (exportBtn) exportBtn.classList.toggle("hidden", !resp.canExport);
 
     if (resp.needsSettingsHint) {
       el("resp-banner-text").textContent = resp.error || "需要授权网络域名";
       el("resp-settings-banner").classList.remove("hidden");
     } else {
       el("resp-settings-banner").classList.add("hidden");
+    }
+
+    const truncBanner = el("resp-truncated-banner");
+    const truncText = el("resp-truncated-text");
+    if (truncBanner && truncText) {
+      if (resp.truncated && !resp.error) {
+        const capHint = resp.exportCapped ? "（文件上限 64 MiB，将导出前 64 MiB）" : "";
+        truncText.textContent = `响应体过大（总计 ${formatByteSize(resp.sizeBytes || 0)}），当前仅预览前 2 MiB${capHint}`;
+        truncBanner.classList.remove("hidden");
+      } else {
+        truncBanner.classList.add("hidden");
+      }
     }
 
     renderResponseContent();
@@ -495,6 +618,10 @@
   el("btn-copy-resp").addEventListener("click", () => {
     if (el("resp-output").textContent) copyTextToClipboard(el("resp-output").textContent);
   });
+  const btnExportResp = el("btn-export-resp");
+  if (btnExportResp) btnExportResp.addEventListener("click", startExportResponse);
+  const btnExportFullResp = el("btn-export-full-resp");
+  if (btnExportFullResp) btnExportFullResp.addEventListener("click", startExportResponse);
   el("btn-clear-history").addEventListener("click", () => {
     state.history = [];
     renderHistory();
@@ -591,6 +718,8 @@
       post({ op: "refresh" });
     } else if (msg.op === "httpResponse") {
       renderResponse(msg);
+    } else if (msg.op === "responseExportChunk") {
+      handleResponseExportChunk(msg);
     } else if (RB.handleExportSyncMessage(msg)) {
       // handled in export-sync.js
     } else if (msg.op === "selectEndpoint") {

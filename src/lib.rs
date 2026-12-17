@@ -6,7 +6,7 @@ mod search;
 mod sync;
 
 use export::{ExportOptions, export_endpoints};
-use http_client::ProxyRequest;
+use http_client::{CachedResponseExport, EXPORT_CHUNK_BYTES, ProxyRequest};
 use model::{ApiEndpoint, ProjectScanResult};
 use sync::{SyncRequest, execute_sync};
 use openidea_plugin::language_features::{Document as ProviderDoc, GutterAction, LanguageFeatures};
@@ -39,6 +39,7 @@ pub struct RestfulBox {
     last_generations: HashMap<String, u64>,
     active_scans: HashMap<String, ActiveScan>,
     pending_select_id: Option<String>,
+    last_response_export: Option<CachedResponseExport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -723,7 +724,9 @@ impl Views for RestfulBox {
             }
             "sendRequest" => {
                 if let Ok(req) = serde_json::from_value::<ProxyRequest>(v) {
-                    let mut resp = http_client::execute_request(req, Self::request_timeout_ms());
+                    let (mut resp, cached_export) =
+                        http_client::execute_request(req, Self::request_timeout_ms());
+                    self.last_response_export = cached_export;
                     if let Ok(msg) = serde_json::to_string(&resp)
                         && host::post_view_message(VIEW_ID, &msg).is_err()
                     {
@@ -733,13 +736,47 @@ impl Views for RestfulBox {
                             limit -= 1;
                         }
                         resp.body.truncate(limit);
+                        resp.truncated = true;
                         resp.body.push_str(
-                            "\n\n/* [RestfulBox] 响应消息转义后超过面板传输上限，已自动裁剪展示前 512 KiB。 */",
+                            "\n\n/* [RestfulBox] 响应消息转义后超过面板传输上限，已自动裁剪展示前 512 KiB。可点击上方「导出完整响应」保存到本地。 */",
                         );
                         if let Ok(smaller) = serde_json::to_string(&resp) {
                             let _ = host::post_view_message(VIEW_ID, &smaller);
                         }
                     }
+                }
+            }
+            "exportResponseChunk" => {
+                let seq = v.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                let offset = v.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let payload = match &self.last_response_export {
+                    Some(cached) if seq == 0 || cached.seq == seq => {
+                        let total = cached.bytes.len();
+                        let start = offset.min(total);
+                        let end = (start + EXPORT_CHUNK_BYTES).min(total);
+                        let chunk_b64 = http_client::encode_base64(&cached.bytes[start..end]);
+                        json!({
+                            "op": "responseExportChunk",
+                            "ok": true,
+                            "seq": cached.seq,
+                            "offset": start,
+                            "nextOffset": end,
+                            "totalBytes": total,
+                            "done": end >= total,
+                            "complete": cached.complete,
+                            "filename": cached.filename,
+                            "chunkBase64": chunk_b64,
+                        })
+                    }
+                    _ => json!({
+                        "op": "responseExportChunk",
+                        "ok": false,
+                        "seq": seq,
+                        "error": "当前响应缓存已失效或已被新请求覆盖，请重新发送后再导出。",
+                    }),
+                };
+                if let Ok(msg) = serde_json::to_string(&payload) {
+                    let _ = host::post_view_message(VIEW_ID, &msg);
                 }
             }
             "saveState" => {

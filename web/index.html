@@ -152,12 +152,17 @@
               <span id="resp-size" class="rb-muted"></span>
               <div class="rb-resp-actions">
                 <button id="btn-resp-mode" class="rb-btn-link">Headers</button>
+                <button id="btn-export-resp" class="rb-btn-link hidden" title="导出完整响应到本地文件">导出</button>
                 <button id="btn-copy-resp" class="rb-btn-link">复制</button>
               </div>
             </div>
             <div id="resp-settings-banner" class="rb-banner hidden">
               <span id="resp-banner-text"></span>
               <button id="btn-open-settings-grant" class="rb-btn-sm">打开设置授权域名</button>
+            </div>
+            <div id="resp-truncated-banner" class="rb-banner hidden">
+              <span id="resp-truncated-text"></span>
+              <button id="btn-export-full-resp" class="rb-btn-sm">导出完整响应</button>
             </div>
             <pre id="resp-output" class="rb-resp-pre">点击 Send 发送请求后，响应结果将显示在这里。</pre>
           </div>
