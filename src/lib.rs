@@ -246,9 +246,9 @@ impl RestfulBox {
         let project_name = active.scanner.project_name.clone();
         if done {
             let finished = self.active_scans.remove(&root).unwrap();
-            let gen = finished.scanner.generation;
+            let scan_gen = finished.scanner.generation;
             let result = finished.scanner.finish(finished.started.elapsed().as_millis() as u64);
-            let committed = self.commit_scan_result(&root, gen, result);
+            let committed = self.commit_scan_result(&root, scan_gen, result);
             return self.post_init_with_scan(committed);
         }
         let progress = json!({
@@ -530,7 +530,7 @@ impl Plugin for RestfulBox {
                     && let Some(editor) = ctx.editor()
                 {
                     let ed_path = editor.path();
-                    if let Ok(text) = editor.text() {
+                    if let Ok(text) = proj.read_file(&ed_path) {
                         let line = editor.selections().ok().and_then(|s| s.first().map(|r| r.start.line)).unwrap_or(0);
                         let local_eps = scanner::parse_document_endpoints(&ed_path, &text);
                         ep = arg
@@ -573,9 +573,10 @@ impl Plugin for RestfulBox {
                     .ok()
                     .and_then(|scan| Self::find_endpoint_at_caret(&scan.endpoints, &editor.path(), line))
                     .or_else(|| {
-                        let text = editor.text().ok()?;
-                        let local_eps = scanner::parse_document_endpoints(&editor.path(), &text);
-                        Self::find_endpoint_at_caret(&local_eps, &editor.path(), line)
+                        let ed_path = editor.path();
+                        let text = proj.read_file(&ed_path).ok()?;
+                        let local_eps = scanner::parse_document_endpoints(&ed_path, &text);
+                        Self::find_endpoint_at_caret(&local_eps, &ed_path, line)
                     })
                     .ok_or_else(|| Error::NotFound("当前光标位置未识别到接口方法".into()))?;
                 let url = format!("{}{}", ep.base_url.trim_end_matches('/'), ep.path);
