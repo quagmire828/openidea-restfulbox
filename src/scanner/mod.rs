@@ -1,9 +1,9 @@
-mod config;
-mod dto;
+pub(crate) mod config;
+pub(crate) mod dto;
 
 use crate::model::{ApiEndpoint, KeyValueItem, ProjectScanResult};
 use config::{
-    discover_config_urls, discover_modules, fallback_module_name, find_best_url,
+    ModuleInfo, discover_config_urls, discover_modules, fallback_module_name, find_best_url,
     has_web_bootstrap_marker, is_ignored_path, is_source_file, make_rel_path, match_module,
 };
 use dto::{
@@ -11,7 +11,279 @@ use dto::{
     extract_import_context, is_simple_scalar, is_simple_scalar_or_query_dto,
     parse_param_type_and_name, sample_scalar_str,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Cheap substring pre-check: skips the vast majority of Service/DAO/Entity/Util files
+/// that cannot possibly declare Spring MVC, OpenFeign, or JAX-RS endpoints.
+pub(crate) fn has_endpoint_marker(content: &str) -> bool {
+    content.contains("Mapping")
+        || content.contains("@RestController")
+        || content.contains("@Controller")
+        || content.contains("@FeignClient")
+        || content.contains("@Path")
+        || content.contains("@GET")
+        || content.contains("@POST")
+        || content.contains("@PUT")
+        || content.contains("@DELETE")
+        || content.contains("@PATCH")
+        || content.contains("@HEAD")
+        || content.contains("@OPTIONS")
+}
+
+/// Stateful batched scanner used by the WASM host to stay far below OpenIDEA's
+/// per-call 5B fuel budget even on multi-thousand-file enterprise monorepos.
+pub(crate) struct IncrementalScan {
+    pub project_root: String,
+    pub project_name: String,
+    pub generation: u64,
+    pub modules: Vec<ModuleInfo>,
+    pub root_base_url: String,
+    pub source_paths: Vec<String>,
+    pub cursor: usize,
+    stem_to_paths: HashMap<String, Vec<String>>,
+    loaded_dto_files: HashSet<String>,
+    dto_index: DtoIndex,
+    pub endpoints: Vec<ApiEndpoint>,
+}
+
+impl IncrementalScan {
+    pub fn new(
+        project_root: &str,
+        project_name: &str,
+        default_base_url: &str,
+        generation: u64,
+        config_files: &[(String, String)],
+        mut source_paths: Vec<String>,
+    ) -> Self {
+        let mut modules = discover_modules(project_root, project_name, config_files);
+        let config_urls = discover_config_urls(project_root, config_files);
+        for m in &mut modules {
+            if let Some(url) = find_best_url(&m.dir_prefix, &config_urls) {
+                m.base_url = Some(url);
+            }
+            m.has_web_config = config_urls.iter().any(|(cfg_prefix, _)| cfg_prefix == &m.dir_prefix);
+        }
+        let root_base_url = find_best_url("", &config_urls).unwrap_or_else(|| default_base_url.to_owned());
+
+        let mut stem_to_paths: HashMap<String, Vec<String>> = HashMap::with_capacity(source_paths.len());
+        for p in &source_paths {
+            let stem = file_stem_name(p);
+            stem_to_paths.entry(stem).or_default().push(p.clone());
+        }
+
+        // Scan likely endpoint/bootstrap files first so progress shows endpoints immediately.
+        source_paths.sort_by_key(|p| {
+            let fname = p.rsplit(['/', '\\']).next().unwrap_or(p);
+            if fname.contains("Controller")
+                || fname.contains("Client")
+                || fname.contains("Resource")
+                || fname.contains("Endpoint")
+                || fname.contains("Api")
+                || fname.contains("Application")
+            {
+                0u8
+            } else {
+                1u8
+            }
+        });
+
+        Self {
+            project_root: project_root.to_owned(),
+            project_name: project_name.to_owned(),
+            generation,
+            modules,
+            root_base_url,
+            source_paths,
+            cursor: 0,
+            stem_to_paths,
+            loaded_dto_files: HashSet::new(),
+            dto_index: DtoIndex::default(),
+            endpoints: Vec::new(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.cursor >= self.source_paths.len()
+    }
+
+    pub fn scan_batch<F>(&mut self, mut read_file: F, max_files: usize, max_bytes: usize) -> (usize, usize, usize, bool)
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut files_done = 0usize;
+        let mut bytes_done = 0usize;
+
+        while self.cursor < self.source_paths.len() {
+            if files_done > 0 && (files_done >= max_files || bytes_done >= max_bytes) {
+                break;
+            }
+            let abs_path = self.source_paths[self.cursor].clone();
+            self.cursor += 1;
+            files_done += 1;
+
+            let Some(content) = read_file(&abs_path) else {
+                continue;
+            };
+            bytes_done += content.len();
+
+            let rel_path = make_rel_path(&abs_path, &self.project_root);
+            if has_web_bootstrap_marker(&content) {
+                if let Some(matched) = match_module(&rel_path, &self.modules, &self.project_name)
+                    && let Some(m) = self
+                        .modules
+                        .iter_mut()
+                        .find(|item| item.name == matched.name && item.dir_prefix == matched.dir_prefix)
+                {
+                    m.has_web_entry = true;
+                }
+            }
+
+            if !has_endpoint_marker(&content) {
+                continue;
+            }
+
+            let module_info = match_module(&rel_path, &self.modules, &self.project_name);
+            let base_url = module_info
+                .as_ref()
+                .and_then(|m| m.base_url.clone())
+                .unwrap_or_else(|| self.root_base_url.clone());
+            let module_name = module_info
+                .map(|m| m.name)
+                .unwrap_or_else(|| fallback_module_name(&rel_path, &self.project_name));
+
+            let stem_map = &self.stem_to_paths;
+            let loaded_set = &mut self.loaded_dto_files;
+            let mut read_by_stem = |stem: &str| -> Vec<String> {
+                let mut texts = Vec::new();
+                if let Some(candidates) = stem_map.get(stem) {
+                    // Cap ambiguous same-name candidates to avoid fuel spikes.
+                    for cand in candidates.iter().take(4) {
+                        if loaded_set.insert(cand.clone())
+                            && let Some(src) = read_file(cand)
+                        {
+                            bytes_done += src.len();
+                            texts.push(src);
+                        }
+                    }
+                }
+                texts
+            };
+
+            let mut parsed = parse_source_endpoints_lazy(
+                &abs_path,
+                &rel_path,
+                &module_name,
+                &base_url,
+                &content,
+                &mut self.dto_index,
+                &mut read_by_stem,
+            );
+            self.endpoints.append(&mut parsed);
+        }
+
+        (self.cursor, self.source_paths.len(), self.endpoints.len(), self.is_done())
+    }
+
+    pub fn finish(mut self, elapsed_ms: u64) -> ProjectScanResult {
+        finalize_scan_result(
+            &self.project_root,
+            &self.project_name,
+            self.root_base_url,
+            &self.modules,
+            &mut self.endpoints,
+            elapsed_ms,
+        )
+    }
+}
+
+pub(crate) fn finalize_scan_result(
+    project_root: &str,
+    project_name: &str,
+    root_base_url: String,
+    modules: &[ModuleInfo],
+    endpoints: &mut Vec<ApiEndpoint>,
+    elapsed_ms: u64,
+) -> ProjectScanResult {
+    endpoints.sort_by(|a, b| {
+        a.module
+            .cmp(&b.module)
+            .then_with(|| a.controller.cmp(&b.controller))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let module_set: BTreeSet<String> = endpoints.iter().map(|e| e.module.clone()).collect();
+    let mut http_ctrl_modules: BTreeSet<String> = BTreeSet::new();
+    let mut detected_urls: BTreeMap<String, String> = BTreeMap::new();
+    for ep in endpoints.iter() {
+        if ep.framework != "OpenFeign" {
+            http_ctrl_modules.insert(ep.module.clone());
+        }
+        detected_urls
+            .entry(ep.module.clone())
+            .or_insert_with(|| ep.base_url.clone());
+    }
+
+    let mut web_module_set: BTreeSet<String> = BTreeSet::new();
+    for m in modules {
+        let is_web = m.is_web_manifest
+            || m.has_web_entry
+            || (m.has_web_config && http_ctrl_modules.contains(&m.name));
+        if is_web && (module_set.contains(&m.name) || m.has_web_entry || m.is_web_manifest) {
+            web_module_set.insert(m.name.clone());
+            if let Some(url) = &m.base_url {
+                detected_urls.insert(m.name.clone(), url.clone());
+            }
+        }
+    }
+    if web_module_set.is_empty() {
+        web_module_set.extend(http_ctrl_modules);
+    }
+
+    let module_base_urls: BTreeMap<String, String> = web_module_set
+        .iter()
+        .filter_map(|m| detected_urls.get(m).map(|u| (m.clone(), u.clone())))
+        .collect();
+
+    ProjectScanResult {
+        project_root: project_root.to_owned(),
+        project_name: project_name.to_owned(),
+        default_base_url: root_base_url,
+        endpoints: std::mem::take(endpoints),
+        modules: module_set.into_iter().collect(),
+        web_modules: web_module_set.into_iter().collect(),
+        module_base_urls,
+        elapsed_ms,
+    }
+}
+
+pub(crate) fn scan_single_file_endpoints<F>(
+    abs_path: &str,
+    project_root: &str,
+    project_name: &str,
+    default_base_url: &str,
+    content: &str,
+    mut read_by_stem: F,
+) -> Vec<ApiEndpoint>
+where
+    F: FnMut(&str) -> Vec<String>,
+{
+    if !is_source_file(abs_path) || !has_endpoint_marker(content) {
+        return Vec::new();
+    }
+    let rel_path = make_rel_path(abs_path, project_root);
+    let module_name = fallback_module_name(&rel_path, project_name);
+    let mut dto_index = DtoIndex::default();
+    parse_source_endpoints_lazy(
+        abs_path,
+        &rel_path,
+        &module_name,
+        default_base_url,
+        content,
+        &mut dto_index,
+        &mut read_by_stem,
+    )
+}
 
 pub fn scan_files(
     project_root: &str,
@@ -56,7 +328,10 @@ pub fn scan_files(
 
     let mut endpoints = Vec::new();
     for (abs_path, content) in files {
-        if !is_source_file(abs_path) || is_ignored_path(abs_path, project_root, exclude_tests) {
+        if !is_source_file(abs_path)
+            || is_ignored_path(abs_path, project_root, exclude_tests)
+            || !has_endpoint_marker(content)
+        {
             continue;
         }
         let rel_path = make_rel_path(abs_path, project_root);
@@ -80,57 +355,14 @@ pub fn scan_files(
         endpoints.append(&mut parsed);
     }
 
-    endpoints.sort_by(|a, b| {
-        a.module
-            .cmp(&b.module)
-            .then_with(|| a.controller.cmp(&b.controller))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-
-    let module_set: BTreeSet<String> = endpoints.iter().map(|e| e.module.clone()).collect();
-    let mut http_ctrl_modules: BTreeSet<String> = BTreeSet::new();
-    let mut detected_urls: BTreeMap<String, String> = BTreeMap::new();
-    for ep in &endpoints {
-        if ep.framework != "OpenFeign" {
-            http_ctrl_modules.insert(ep.module.clone());
-        }
-        detected_urls
-            .entry(ep.module.clone())
-            .or_insert_with(|| ep.base_url.clone());
-    }
-
-    let mut web_module_set: BTreeSet<String> = BTreeSet::new();
-    for m in &modules {
-        let is_web = m.is_web_manifest
-            || m.has_web_entry
-            || (m.has_web_config && http_ctrl_modules.contains(&m.name));
-        if is_web && (module_set.contains(&m.name) || m.has_web_entry || m.is_web_manifest) {
-            web_module_set.insert(m.name.clone());
-            if let Some(url) = &m.base_url {
-                detected_urls.insert(m.name.clone(), url.clone());
-            }
-        }
-    }
-    if web_module_set.is_empty() {
-        web_module_set.extend(http_ctrl_modules);
-    }
-
-    let module_base_urls: BTreeMap<String, String> = web_module_set
-        .iter()
-        .filter_map(|m| detected_urls.get(m).map(|u| (m.clone(), u.clone())))
-        .collect();
-
-    ProjectScanResult {
-        project_root: project_root.to_owned(),
-        project_name: project_name.to_owned(),
-        default_base_url: root_base_url,
-        endpoints,
-        modules: module_set.into_iter().collect(),
-        web_modules: web_module_set.into_iter().collect(),
-        module_base_urls,
-        elapsed_ms: 0,
-    }
+    finalize_scan_result(
+        project_root,
+        project_name,
+        root_base_url,
+        &modules,
+        &mut endpoints,
+        0,
+    )
 }
 
 pub(super) fn brace_delta(line: &str) -> i32 {
@@ -180,7 +412,91 @@ fn parse_source_endpoints(
     content: &str,
     dto_index: &DtoIndex,
 ) -> Vec<ApiEndpoint> {
+    // Legacy read-only path (used by scan_files & parse_document_endpoints).
     let lines: Vec<&str> = content.lines().collect();
+    parse_source_endpoints_core(abs_path, rel_path, module, base_url, &lines, dto_index, None)
+}
+
+fn parse_source_endpoints_lazy<F>(
+    abs_path: &str,
+    rel_path: &str,
+    module: &str,
+    base_url: &str,
+    content: &str,
+    dto_index: &mut DtoIndex,
+    read_by_stem: &mut F,
+) -> Vec<ApiEndpoint>
+where
+    F: FnMut(&str) -> Vec<String>,
+{
+    let lines: Vec<&str> = content.lines().collect();
+    parse_source_endpoints_lazy_core(abs_path, rel_path, module, base_url, &lines, dto_index, read_by_stem)
+}
+
+fn parse_source_endpoints_lazy_core<F>(
+    abs_path: &str,
+    rel_path: &str,
+    module: &str,
+    base_url: &str,
+    lines: &[&str],
+    dto_index: &mut DtoIndex,
+    read_by_stem: &mut F,
+) -> Vec<ApiEndpoint>
+where
+    F: FnMut(&str) -> Vec<String>,
+{
+    // First collect exact method signatures of endpoints in this file, load their referenced
+    // DTOs on demand into `dto_index`, then delegate to the shared core parser.
+    let ctrl_imports = extract_import_context(lines);
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with('@') {
+            let (ann_list, next_i) = read_annotations_from(lines, i);
+            if has_mapping_annotation(&ann_list) && next_i < lines.len() {
+                if is_class_or_interface_decl(lines[next_i].trim()) {
+                    i = next_i + 1;
+                    continue;
+                }
+                let (sig, sig_end, _, _, _) = read_method_signature(lines, next_i);
+                if let Some(p1) = sig.find('(') {
+                    let end = skip_paren_group(sig.as_bytes(), p1);
+                    if end > p1 + 1 && sig.as_bytes()[end - 1] == b')' {
+                        for raw_param in split_top_level(&sig[p1 + 1..end - 1], ',') {
+                            let param = raw_param.trim();
+                            if param.is_empty() {
+                                continue;
+                            }
+                            let clean_decl = strip_param_annotations(param);
+                            if let Some((ty, _)) = parse_param_type_and_name(&clean_decl)
+                                && (param.contains("@RequestBody")
+                                    || (!is_simple_scalar(&ty) && is_simple_scalar_or_query_dto(&ty)))
+                            {
+                                dto_index.ensure_type_loaded(&ty, &ctrl_imports, 0, read_by_stem);
+                            }
+                        }
+                    }
+                }
+                i = sig_end + 1;
+                continue;
+            }
+            i = next_i;
+            continue;
+        }
+        i += 1;
+    }
+    parse_source_endpoints_core(abs_path, rel_path, module, base_url, lines, dto_index, None)
+}
+
+fn parse_source_endpoints_core(
+    abs_path: &str,
+    rel_path: &str,
+    module: &str,
+    base_url: &str,
+    lines: &[&str],
+    dto_index: &DtoIndex,
+    _unused: Option<()>,
+) -> Vec<ApiEndpoint> {
     let ctrl_imports = extract_import_context(&lines);
     let constants = extract_string_constants(&lines);
 

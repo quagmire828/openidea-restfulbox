@@ -563,12 +563,47 @@
         const ep = state.endpoints.find((x) => x.id === msg.pendingSelectId);
         if (ep) selectEndpoint(ep, true);
       }
+    } else if (msg.op === "scanProgress") {
+      if (msg.projectRoot) state.projectRoot = msg.projectRoot;
+      if (msg.projectName) {
+        state.projectName = msg.projectName;
+        el("project-badge").textContent = state.projectName;
+      }
+      const scanned = Number(msg.scanned || 0);
+      const total = Number(msg.total || 0);
+      const found = Number(msg.endpointsFound || 0);
+      const pct = total > 0 ? Math.min(99, Math.round((scanned * 100) / total)) : 0;
+      const statusText = `正在扫描接口... ${scanned}/${total} (${pct}%) · 已发现 ${found} 个`;
+      const countLbl = el("tree-count-label");
+      if (countLbl) countLbl.textContent = statusText;
+      if (state.endpoints.length === 0) {
+        const container = el("tree-list") || el("tree-scroll");
+        if (container) {
+          const box = document.createElement("div");
+          box.className = "rb-muted";
+          box.style.padding = "12px";
+          box.textContent = statusText;
+          container.replaceChildren(box);
+        }
+      }
+      setTimeout(() => post({ op: "scanNext" }), 0);
+    } else if (msg.op === "rescanNeeded") {
+      post({ op: "refresh" });
     } else if (msg.op === "httpResponse") {
       renderResponse(msg);
     } else if (RB.handleExportSyncMessage(msg)) {
       // handled in export-sync.js
     } else if (msg.op === "selectEndpoint") {
-      const ep = state.endpoints.find((x) => x.id === msg.endpointId);
+      const norm = (p) => String(p || "").replace(/\\/g, "/");
+      const targetPath = norm(msg.filePath);
+      const ep =
+        state.endpoints.find((x) => x.id === msg.endpointId) ||
+        (targetPath
+          ? state.endpoints.find((x) => norm(x.filePath) === targetPath && x.line === msg.line)
+          : null) ||
+        (msg.httpMethod && msg.path
+          ? state.endpoints.find((x) => x.httpMethod === msg.httpMethod && x.path === msg.path)
+          : null);
       if (ep) {
         selectEndpoint(ep, true);
         post({ op: "clearPendingSelect" });

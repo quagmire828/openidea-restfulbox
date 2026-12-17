@@ -26,13 +26,94 @@ pub(super) struct DtoClass {
 }
 
 #[derive(Default)]
-pub(super) struct DtoIndex {
+pub(crate) struct DtoIndex {
     by_fqn: HashMap<String, DtoClass>,
 }
 
 impl DtoIndex {
     fn insert(&mut self, fqn: String, dto: DtoClass) {
         self.by_fqn.insert(fqn, dto);
+    }
+
+    /// On-demand DTO loader: only reads and parses candidate DTO files referenced by actual
+    /// endpoints (up to depth 3), avoiding parsing thousands of unrelated Service/DAO files.
+    pub(crate) fn ensure_type_loaded<F>(
+        &mut self,
+        raw_type: &str,
+        ctx: &ImportContext,
+        depth: usize,
+        read_by_stem: &mut F,
+    ) where
+        F: FnMut(&str) -> Vec<String>,
+    {
+        if depth >= 3 {
+            return;
+        }
+        let trimmed = raw_type.trim();
+        if let Some(inner) = extract_generic_arg(trimmed, &["List", "Set", "Collection", "ArrayList"]) {
+            self.ensure_type_loaded(inner, ctx, depth + 1, read_by_stem);
+            return;
+        }
+        let base = simple_type_name(trimmed).trim_end_matches('?');
+        if base.is_empty()
+            || is_simple_scalar(base)
+            || matches!(
+                base,
+                "Object"
+                    | "Map"
+                    | "HashMap"
+                    | "LinkedHashMap"
+                    | "CharSequence"
+                    | "Void"
+                    | "void"
+                    | "short"
+                    | "Short"
+                    | "byte"
+                    | "Byte"
+                    | "char"
+                    | "Character"
+                    | "MultipartFile"
+            )
+        {
+            return;
+        }
+
+        if self.resolve(trimmed, ctx).is_none() {
+            let mut stems_to_try = vec![base.to_owned()];
+            let before_generic = trimmed.split('<').next().unwrap_or(trimmed).trim();
+            if let Some((outer, _)) = before_generic.split_once('.') {
+                let outer_clean = outer.trim();
+                if !outer_clean.is_empty() && outer_clean != base {
+                    stems_to_try.push(outer_clean.to_owned());
+                }
+            }
+            for stem in stems_to_try {
+                for src in read_by_stem(&stem) {
+                    collect_dtos(&src, self);
+                }
+            }
+        }
+
+        let next_targets = self.resolve(trimmed, ctx).map(|dto| {
+            let imports = dto.imports.clone();
+            let sup = dto.super_name.clone();
+            let field_types: Vec<String> = dto
+                .fields
+                .iter()
+                .filter(|f| f.name != "serialVersionUID")
+                .map(|f| f.type_name.clone())
+                .collect();
+            (imports, sup, field_types)
+        });
+
+        if let Some((dto_imports, sup, field_types)) = next_targets {
+            if let Some(s) = sup {
+                self.ensure_type_loaded(&s, &dto_imports, depth + 1, read_by_stem);
+            }
+            for ft in field_types {
+                self.ensure_type_loaded(&ft, &dto_imports, depth + 1, read_by_stem);
+            }
+        }
     }
 
     pub fn resolve(&self, raw_type: &str, ctx: &ImportContext) -> Option<&DtoClass> {

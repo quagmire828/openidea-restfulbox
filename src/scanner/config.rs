@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
-pub(super) struct ModuleInfo {
+pub(crate) struct ModuleInfo {
     pub name: String,
     pub dir_prefix: String,
     pub base_url: Option<String>,
@@ -10,11 +10,11 @@ pub(super) struct ModuleInfo {
     pub has_web_config: bool,
 }
 
-pub(super) fn is_source_file(path: &str) -> bool {
+pub(crate) fn is_source_file(path: &str) -> bool {
     path.ends_with(".java") || path.ends_with(".kt")
 }
 
-pub(super) fn is_ignored_path(abs_path: &str, root: &str, exclude_tests: bool) -> bool {
+pub(crate) fn is_ignored_path(abs_path: &str, root: &str, exclude_tests: bool) -> bool {
     let rel = make_rel_path(abs_path, root);
     let norm = rel.replace('\\', "/");
     if norm.contains("/target/")
@@ -24,6 +24,9 @@ pub(super) fn is_ignored_path(abs_path: &str, root: &str, exclude_tests: bool) -
         || norm.contains("/node_modules/")
         || norm.starts_with("node_modules/")
         || norm.contains("/.git/")
+        || norm.starts_with(".git/")
+        || norm.contains("/.m2/")
+        || norm.starts_with(".m2/")
     {
         return true;
     }
@@ -34,7 +37,7 @@ pub(super) fn is_ignored_path(abs_path: &str, root: &str, exclude_tests: bool) -
             || norm.contains("/tests/"))
 }
 
-pub(super) fn make_rel_path(abs_path: &str, root: &str) -> String {
+pub(crate) fn make_rel_path(abs_path: &str, root: &str) -> String {
     let clean_root = root.trim_end_matches(['/', '\\']);
     if let Some(rest) = abs_path.strip_prefix(clean_root) {
         rest.trim_start_matches(['/', '\\']).to_owned()
@@ -63,7 +66,7 @@ pub(super) fn has_web_manifest_deps(content: &str) -> bool {
     .any(|kw| content.contains(kw))
 }
 
-pub(super) fn has_web_bootstrap_marker(content: &str) -> bool {
+pub(crate) fn has_web_bootstrap_marker(content: &str) -> bool {
     content.contains("@SpringBootApplication")
         || content.contains("@SpringCloudApplication")
         || content.contains("SpringApplication.run(")
@@ -71,7 +74,7 @@ pub(super) fn has_web_bootstrap_marker(content: &str) -> bool {
         || content.contains("@ApplicationPath")
 }
 
-pub(super) fn discover_modules(root: &str, project_name: &str, files: &[(String, String)]) -> Vec<ModuleInfo> {
+pub(crate) fn discover_modules(root: &str, project_name: &str, files: &[(String, String)]) -> Vec<ModuleInfo> {
     let mut modules = Vec::new();
     let mut gradle_web_dirs: BTreeSet<String> = BTreeSet::new();
     for (abs_path, content) in files {
@@ -135,7 +138,7 @@ pub(super) fn discover_modules(root: &str, project_name: &str, files: &[(String,
     modules
 }
 
-pub(super) fn match_module(rel_path: &str, modules: &[ModuleInfo], _project_name: &str) -> Option<ModuleInfo> {
+pub(crate) fn match_module(rel_path: &str, modules: &[ModuleInfo], _project_name: &str) -> Option<ModuleInfo> {
     let norm = rel_path.replace('\\', "/");
     for m in modules {
         if m.dir_prefix.is_empty() {
@@ -148,7 +151,7 @@ pub(super) fn match_module(rel_path: &str, modules: &[ModuleInfo], _project_name
     None
 }
 
-pub(super) fn fallback_module_name(rel_path: &str, project_name: &str) -> String {
+pub(crate) fn fallback_module_name(rel_path: &str, project_name: &str) -> String {
     let norm = rel_path.replace('\\', "/");
     if let Some(pos) = norm.find("/src/") {
         let prefix = &norm[..pos];
@@ -196,8 +199,8 @@ fn extract_gradle_includes(text: &str) -> Vec<String> {
     out
 }
 
-pub(super) fn discover_config_urls(root: &str, files: &[(String, String)]) -> Vec<(String, String)> {
-    let mut result = Vec::new();
+pub(crate) fn discover_config_urls(root: &str, files: &[(String, String)]) -> Vec<(String, String)> {
+    let mut ranked: Vec<(String, u8, String)> = Vec::new();
     for (abs_path, content) in files {
         let rel = make_rel_path(abs_path, root).replace('\\', "/");
         let file_name = rel.rsplit('/').next().unwrap_or("");
@@ -226,18 +229,32 @@ pub(super) fn discover_config_urls(root: &str, files: &[(String, String)]) -> Ve
             let p = port.unwrap_or(8080);
             let cp = ctx_path
                 .map(|c| {
-                    let c = c.trim().trim_matches(['"', '\'']).to_owned();
-                    if c == "/" { String::new() } else if c.starts_with('/') { c } else { format!("/{c}") }
+                    let c = c.trim().trim_matches(['"', '\'']).trim_end_matches('/').to_owned();
+                    if c.is_empty() { String::new() } else if c.starts_with('/') { c } else { format!("/{c}") }
                 })
                 .unwrap_or_default();
-            result.push((prefix, format!("http://localhost:{p}{cp}")));
+            // Prefer local/default config over dev/test/prod when multiple profiles exist.
+            let lower = rel.to_ascii_lowercase();
+            let priority = if lower.contains("/local/") || lower.contains("application-local.") {
+                0
+            } else if file_name == "application.yml"
+                || file_name == "application.yaml"
+                || file_name == "application.properties"
+            {
+                1
+            } else if lower.contains("/dev/") || lower.contains("application-dev.") {
+                2
+            } else {
+                3
+            };
+            ranked.push((prefix, priority, format!("http://localhost:{p}{cp}")));
         }
     }
-    result.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-    result
+    ranked.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(prefix, _, url)| (prefix, url)).collect()
 }
 
-pub(super) fn find_best_url(dir_prefix: &str, configs: &[(String, String)]) -> Option<String> {
+pub(crate) fn find_best_url(dir_prefix: &str, configs: &[(String, String)]) -> Option<String> {
     for (cfg_prefix, url) in configs {
         if cfg_prefix == dir_prefix
             || (!cfg_prefix.is_empty() && dir_prefix.starts_with(&format!("{cfg_prefix}/")))

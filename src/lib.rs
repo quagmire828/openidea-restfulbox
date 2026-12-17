@@ -23,11 +23,21 @@ use std::collections::HashMap;
 pub const VIEW_ID: &str = "restfulbox";
 const SEARCH_CATEGORY_APIS: &str = "apis";
 const MAX_SCAN_FILES: u32 = 20000;
+const SCAN_BATCH_MAX_FILES: usize = 200;
+const SCAN_BATCH_MAX_BYTES: usize = 1_500_000;
+const SYNC_SCAN_MAX_FILES: usize = 350;
+const MAX_INCREMENTAL_FILES: usize = 20;
+
+struct ActiveScan {
+    scanner: scanner::IncrementalScan,
+    started: std::time::Instant,
+}
 
 #[derive(Default)]
 pub struct RestfulBox {
     scans: HashMap<String, ProjectScanResult>,
     last_generations: HashMap<String, u64>,
+    active_scans: HashMap<String, ActiveScan>,
     pending_select_id: Option<String>,
 }
 
@@ -74,35 +84,20 @@ impl RestfulBox {
             .unwrap_or(30_000)
     }
 
-    fn get_or_scan(&mut self, project: &Project, force: bool) -> Result<ProjectScanResult, Error> {
-        let root = project.root()?;
-        let generation = project.generation().unwrap_or(0);
-        if !force
-            && let Some(cached) = self.scans.get(&root)
-            && self.last_generations.get(&root).copied() == Some(generation)
-        {
-            return Ok(cached.clone());
-        }
-        if !force
-            && !self.scans.contains_key(&root)
-            && let Some((cached_gen, cached)) = Self::load_scan_cache(&root)
-            && cached_gen == generation
-        {
-            self.scans.insert(root.clone(), cached.clone());
-            self.last_generations.insert(root, generation);
-            return Ok(cached);
-        }
-
-        let start = std::time::Instant::now();
-        let project_name = root
-            .trim_end_matches(['/', '\\'])
+    fn project_name_of(root: &str) -> String {
+        root.trim_end_matches(['/', '\\'])
             .rsplit(['/', '\\'])
             .next()
             .filter(|s| !s.is_empty())
             .unwrap_or("project")
-            .to_owned();
+            .to_owned()
+    }
 
-        let mut paths = Vec::new();
+    fn build_incremental_scan(project: &Project, root: &str, generation: u64) -> scanner::IncrementalScan {
+        let project_name = Self::project_name_of(root);
+        let exclude_tests = Self::exclude_tests();
+
+        let mut cfg_paths = Vec::new();
         for glob in [
             "**/pom.xml",
             "**/build.gradle",
@@ -114,40 +109,164 @@ impl RestfulBox {
             "**/application*.properties",
             "**/bootstrap*.yml",
             "**/bootstrap*.properties",
-            "**/*.java",
-            "**/*.kt",
         ] {
             if let Ok(found) = project.find_files(glob, MAX_SCAN_FILES) {
-                paths.extend(found);
+                cfg_paths.extend(found);
             }
         }
-        paths.sort();
-        paths.dedup();
+        cfg_paths.sort();
+        cfg_paths.dedup();
+        cfg_paths.retain(|p| !scanner::config::is_ignored_path(p, root, true));
 
-        let mut files = Vec::with_capacity(paths.len());
-        for p in paths {
+        let mut config_files = Vec::with_capacity(cfg_paths.len());
+        for p in cfg_paths {
             if let Ok(text) = project.read_file(&p) {
-                files.push((p, text));
+                config_files.push((p, text));
             }
         }
 
-        let mut result = scanner::scan_files(
-            &root,
+        let mut source_paths = Vec::new();
+        for glob in ["**/*.java", "**/*.kt"] {
+            if let Ok(found) = project.find_files(glob, MAX_SCAN_FILES) {
+                source_paths.extend(found);
+            }
+        }
+        source_paths.sort();
+        source_paths.dedup();
+        source_paths.retain(|p| {
+            scanner::config::is_source_file(p) && !scanner::config::is_ignored_path(p, root, exclude_tests)
+        });
+
+        scanner::IncrementalScan::new(
+            root,
             &project_name,
             &Self::default_base_url(),
-            Self::exclude_tests(),
-            &files,
-        );
-        result.elapsed_ms = start.elapsed().as_millis() as u64;
+            generation,
+            &config_files,
+            source_paths,
+        )
+    }
 
-        Self::save_scan_cache(&root, generation, &result);
-        self.scans.insert(root.clone(), result.clone());
-        self.last_generations.insert(root, generation);
+    fn try_cached_scan(&mut self, root: &str, generation: u64, force: bool) -> Option<ProjectScanResult> {
+        if force {
+            return None;
+        }
+        if let Some(cached) = self.scans.get(root)
+            && self.last_generations.get(root).copied() == Some(generation)
+        {
+            return Some(cached.clone());
+        }
+        if !self.scans.contains_key(root)
+            && let Some((cached_gen, cached)) = Self::load_scan_cache(root)
+            && cached_gen == generation
+        {
+            self.scans.insert(root.to_owned(), cached.clone());
+            self.last_generations.insert(root.to_owned(), generation);
+            return Some(cached);
+        }
+        None
+    }
+
+    fn commit_scan_result(&mut self, root: &str, generation: u64, result: ProjectScanResult) -> ProjectScanResult {
+        Self::save_scan_cache(root, generation, &result);
+        self.scans.insert(root.to_owned(), result.clone());
+        self.last_generations.insert(root.to_owned(), generation);
+        result
+    }
+
+    fn get_or_scan(&mut self, project: &Project, force: bool) -> Result<ProjectScanResult, Error> {
+        let root = project.root()?;
+        let generation = project.generation().unwrap_or(0);
+        if let Some(cached) = self.try_cached_scan(&root, generation, force) {
+            return Ok(cached);
+        }
+        // When a non-forced caller (e.g. search / export) asks while we already have an
+        // in-memory scan for a huge repo, reuse it instead of blowing the fuel budget.
+        if !force && let Some(stale) = self.scans.get(&root) {
+            return Ok(stale.clone());
+        }
+
+        let start = std::time::Instant::now();
+        let mut session = Self::build_incremental_scan(project, &root, generation);
+        if session.source_paths.len() <= SYNC_SCAN_MAX_FILES {
+            session.scan_batch(
+                |p| project.read_file(p).ok(),
+                usize::MAX,
+                usize::MAX,
+            );
+            let result = session.finish(start.elapsed().as_millis() as u64);
+            return Ok(self.commit_scan_result(&root, generation, result));
+        }
+
+        // Large project fallback for synchronous callers (search / command):
+        // scan only the first fuel-safe batch (prioritized by Controller/Client/Api names)
+        // without caching the partial result so the WebView can still complete a full scan.
+        session.scan_batch(
+            |p| project.read_file(p).ok(),
+            SCAN_BATCH_MAX_FILES,
+            SCAN_BATCH_MAX_BYTES,
+        );
+        let result = session.finish(start.elapsed().as_millis() as u64);
         Ok(result)
     }
 
+    fn start_or_step_view_scan(&mut self, project: &Project, force: bool) -> Result<(), Error> {
+        let root = project.root()?;
+        let generation = project.generation().unwrap_or(0);
+        if let Some(cached) = self.try_cached_scan(&root, generation, force) {
+            self.active_scans.remove(&root);
+            return self.post_init_with_scan(cached);
+        }
+        if force {
+            self.active_scans.remove(&root);
+        }
+        if !self.active_scans.contains_key(&root) {
+            let session = Self::build_incremental_scan(project, &root, generation);
+            self.active_scans.insert(
+                root.clone(),
+                ActiveScan {
+                    scanner: session,
+                    started: std::time::Instant::now(),
+                },
+            );
+        }
+        self.step_active_scan(project)
+    }
+
+    fn step_active_scan(&mut self, project: &Project) -> Result<(), Error> {
+        let root = project.root()?;
+        let Some(active) = self.active_scans.get_mut(&root) else {
+            return self.start_or_step_view_scan(project, false);
+        };
+        let (scanned, total, endpoints_found, done) = active.scanner.scan_batch(
+            |p| project.read_file(p).ok(),
+            SCAN_BATCH_MAX_FILES,
+            SCAN_BATCH_MAX_BYTES,
+        );
+        let project_name = active.scanner.project_name.clone();
+        if done {
+            let finished = self.active_scans.remove(&root).unwrap();
+            let gen = finished.scanner.generation;
+            let result = finished.scanner.finish(finished.started.elapsed().as_millis() as u64);
+            let committed = self.commit_scan_result(&root, gen, result);
+            return self.post_init_with_scan(committed);
+        }
+        let progress = json!({
+            "op": "scanProgress",
+            "projectRoot": root,
+            "projectName": project_name,
+            "scanned": scanned,
+            "total": total,
+            "endpointsFound": endpoints_found,
+        });
+        if let Ok(msg) = serde_json::to_string(&progress) {
+            let _ = host::post_view_message(VIEW_ID, &msg);
+        }
+        Ok(())
+    }
+
     fn scan_cache_key(root: &str) -> String {
-        format!("restfulbox:scan:v3:{root}")
+        format!("restfulbox:scan:v4:{root}")
     }
 
     fn load_scan_cache(root: &str) -> Option<(u64, ProjectScanResult)> {
@@ -176,8 +295,7 @@ impl RestfulBox {
         }
     }
 
-    fn post_init(&mut self, project: &Project, force: bool) -> Result<(), Error> {
-        let scan = self.get_or_scan(project, force)?;
+    fn post_init_with_scan(&self, scan: ProjectScanResult) -> Result<(), Error> {
         let saved_state = Self::load_saved_state(&scan.project_root);
         let payload = InitPayload {
             op: "init",
@@ -192,6 +310,121 @@ impl RestfulBox {
         let json = serde_json::to_string(&payload).map_err(|e| Error::Failed(e.to_string()))?;
         let _ = host::post_view_message(VIEW_ID, &json);
         Ok(())
+    }
+
+    fn post_init(&mut self, project: &Project, force: bool) -> Result<(), Error> {
+        self.start_or_step_view_scan(project, force)
+    }
+
+    fn is_config_or_build_file(path: &str) -> bool {
+        let fname = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        fname == "pom.xml"
+            || fname == "build.gradle"
+            || fname == "build.gradle.kts"
+            || fname == "settings.gradle"
+            || fname == "settings.gradle.kts"
+            || ((fname.starts_with("application") || fname.starts_with("bootstrap"))
+                && (fname.ends_with(".yml")
+                    || fname.ends_with(".yaml")
+                    || fname.ends_with(".properties")))
+    }
+
+    fn apply_incremental_file_updates(
+        &mut self,
+        project: &Project,
+        root: &str,
+        changed_paths: &[String],
+        removed_paths: &[String],
+    ) -> bool {
+        let Some(existing) = self.scans.get_mut(root) else {
+            return false;
+        };
+        let exclude_tests = Self::exclude_tests();
+        let default_base_url = existing.default_base_url.clone();
+        let project_name = existing.project_name.clone();
+        let mut touched_any = false;
+
+        for rp in removed_paths {
+            let before = existing.endpoints.len();
+            existing.endpoints.retain(|ep| !Self::same_file(ep, rp));
+            if existing.endpoints.len() != before {
+                touched_any = true;
+            }
+        }
+
+        for cp in changed_paths {
+            if !scanner::config::is_source_file(cp) || scanner::config::is_ignored_path(cp, root, exclude_tests) {
+                continue;
+            }
+            let prev_module_and_url = existing
+                .endpoints
+                .iter()
+                .find(|ep| Self::same_file(ep, cp))
+                .map(|ep| (ep.module.clone(), ep.base_url.clone()));
+            let before = existing.endpoints.len();
+            existing.endpoints.retain(|ep| !Self::same_file(ep, cp));
+            if existing.endpoints.len() != before {
+                touched_any = true;
+            }
+
+            if let Ok(text) = project.read_file(cp) {
+                let (mod_override, base_url) = prev_module_and_url.unwrap_or_else(|| {
+                    (String::new(), default_base_url.clone())
+                });
+                let mut parsed = scanner::scan_single_file_endpoints(
+                    cp,
+                    root,
+                    &project_name,
+                    &base_url,
+                    &text,
+                    |stem| {
+                        let mut found_texts = Vec::new();
+                        for ext in ["java", "kt"] {
+                            let pat = format!("**/{stem}.{ext}");
+                            if let Ok(paths) = project.find_files(&pat, 4) {
+                                for p in paths {
+                                    if !scanner::config::is_ignored_path(&p, root, exclude_tests)
+                                        && let Ok(src) = project.read_file(&p)
+                                    {
+                                        found_texts.push(src);
+                                    }
+                                }
+                            }
+                        }
+                        found_texts
+                    },
+                );
+                if !mod_override.is_empty() {
+                    for ep in &mut parsed {
+                        ep.module = mod_override.clone();
+                        ep.id = format!(
+                            "{}:{}:{}:{}:{}:{}",
+                            ep.module, ep.controller, ep.method_name, ep.http_method, ep.path, ep.line
+                        );
+                    }
+                }
+                if !parsed.is_empty() {
+                    touched_any = true;
+                    existing.endpoints.append(&mut parsed);
+                }
+            }
+        }
+
+        if touched_any {
+            existing.endpoints.sort_by(|a, b| {
+                a.module
+                    .cmp(&b.module)
+                    .then_with(|| a.controller.cmp(&b.controller))
+                    .then_with(|| a.line.cmp(&b.line))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            let generation = project.generation().unwrap_or(0);
+            let snapshot = existing.clone();
+            Self::save_scan_cache(root, generation, &snapshot);
+            self.last_generations.insert(root.to_owned(), generation);
+            let _ = self.post_init_with_scan(snapshot);
+        }
+        true
     }
 
     fn same_file(ep: &ApiEndpoint, path: &str) -> bool {
@@ -267,23 +500,46 @@ impl Plugin for RestfulBox {
             }
             "refresh" => {
                 let proj = self.active_project(ctx).ok_or_else(|| Error::NotFound("当前没有打开的项目".into()))?;
-                let scan = self.get_or_scan(&proj, true)?;
-                let count = scan.endpoints.len();
-                let _ = self.post_init(&proj, false);
-                Ok(Some(format!("RestfulBox 已刷新：共发现 {count} 个接口")))
+                let _ = host::reveal_view(VIEW_ID);
+                self.start_or_step_view_scan(&proj, true)?;
+                if let Ok(root) = proj.root()
+                    && let Some(scan) = self.scans.get(&root)
+                    && !self.active_scans.contains_key(&root)
+                {
+                    return Ok(Some(format!("RestfulBox 已刷新：共发现 {} 个接口", scan.endpoints.len())));
+                }
+                Ok(Some("RestfulBox 正在分批扫描接口…".into()))
             }
             "open-current-method" => {
                 let proj = self.active_project(ctx).ok_or_else(|| Error::NotFound("当前没有打开的项目".into()))?;
-                let mut scan = self.get_or_scan(&proj, false)?;
-                let mut ep = arg.and_then(|raw| Self::find_endpoint_from_gutter_arg(&scan.endpoints, raw));
+                let root = proj.root()?;
+                let generation = proj.generation().unwrap_or(0);
+                let cached = self.try_cached_scan(&root, generation, false).or_else(|| self.scans.get(&root).cloned());
+                let mut ep = cached.as_ref().and_then(|scan| {
+                    arg.and_then(|raw| Self::find_endpoint_from_gutter_arg(&scan.endpoints, raw)).or_else(|| {
+                        ctx.editor().and_then(|editor| {
+                            let line = editor.selections().ok()?.first().map_or(0, |r| r.start.line);
+                            Self::find_endpoint_at_caret(&scan.endpoints, &editor.path(), line)
+                        })
+                    })
+                });
+
+                // If not yet in full cache (e.g. large repo cold start or newly edited method),
+                // parse ONLY the current file rather than triggering a full project rescan.
                 if ep.is_none()
                     && let Some(editor) = ctx.editor()
                 {
-                    let line = editor.selections()?.first().map_or(0, |r| r.start.line);
-                    ep = Self::find_endpoint_at_caret(&scan.endpoints, &editor.path(), line);
+                    let ed_path = editor.path();
+                    if let Ok(text) = editor.text() {
+                        let line = editor.selections().ok().and_then(|s| s.first().map(|r| r.start.line)).unwrap_or(0);
+                        let local_eps = scanner::parse_document_endpoints(&ed_path, &text);
+                        ep = arg
+                            .and_then(|raw| Self::find_endpoint_from_gutter_arg(&local_eps, raw))
+                            .or_else(|| Self::find_endpoint_at_caret(&local_eps, &ed_path, line));
+                    }
                 }
-                if ep.is_none() {
-                    scan = self.get_or_scan(&proj, true)?;
+                if ep.is_none() && cached.is_none() {
+                    let scan = self.get_or_scan(&proj, false)?;
                     ep = arg.and_then(|raw| Self::find_endpoint_from_gutter_arg(&scan.endpoints, raw));
                     if ep.is_none()
                         && let Some(editor) = ctx.editor()
@@ -296,16 +552,31 @@ impl Plugin for RestfulBox {
 
                 self.pending_select_id = Some(ep.id.clone());
                 host::reveal_view(VIEW_ID)?;
-                let msg = json!({ "op": "selectEndpoint", "endpointId": ep.id }).to_string();
+                let msg = json!({
+                    "op": "selectEndpoint",
+                    "endpointId": ep.id,
+                    "filePath": ep.file_path,
+                    "line": ep.line,
+                    "httpMethod": ep.http_method,
+                    "path": ep.path,
+                })
+                .to_string();
                 let _ = host::post_view_message(VIEW_ID, &msg);
                 Ok(None)
             }
             "copy-url" => {
                 let editor = ctx.editor().ok_or_else(|| Error::Invalid("当前没有打开的编辑器".into()))?;
                 let proj = self.active_project(ctx).ok_or_else(|| Error::NotFound("当前没有打开的项目".into()))?;
-                let scan = self.get_or_scan(&proj, false)?;
                 let line = editor.selections()?.first().map_or(0, |r| r.start.line);
-                let ep = Self::find_endpoint_at_caret(&scan.endpoints, &editor.path(), line)
+                let ep = self
+                    .get_or_scan(&proj, false)
+                    .ok()
+                    .and_then(|scan| Self::find_endpoint_at_caret(&scan.endpoints, &editor.path(), line))
+                    .or_else(|| {
+                        let text = editor.text().ok()?;
+                        let local_eps = scanner::parse_document_endpoints(&editor.path(), &text);
+                        Self::find_endpoint_at_caret(&local_eps, &editor.path(), line)
+                    })
                     .ok_or_else(|| Error::NotFound("当前光标位置未识别到接口方法".into()))?;
                 let url = format!("{}{}", ep.base_url.trim_end_matches('/'), ep.path);
                 host::copy_to_clipboard(&url)?;
@@ -317,34 +588,85 @@ impl Plugin for RestfulBox {
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
-        let mut should_refresh = false;
+        let mut need_full_rescan = false;
+        let mut changed_paths: Vec<String> = Vec::new();
+        let mut removed_paths: Vec<String> = Vec::new();
+
         for ev in events {
             match ev {
                 Event::FilesChanged(batch) => {
-                    if let Some(root) = &batch.project {
-                        self.last_generations.remove(root);
-                    } else {
-                        self.last_generations.clear();
+                    for p in &batch.created {
+                        if Self::is_config_or_build_file(p) {
+                            need_full_rescan = true;
+                        } else {
+                            changed_paths.push(p.clone());
+                        }
                     }
-                    should_refresh = true;
+                    for p in &batch.modified {
+                        if Self::is_config_or_build_file(p) {
+                            need_full_rescan = true;
+                        } else {
+                            changed_paths.push(p.clone());
+                        }
+                    }
+                    for p in &batch.removed {
+                        if Self::is_config_or_build_file(p) {
+                            need_full_rescan = true;
+                        } else {
+                            removed_paths.push(p.clone());
+                        }
+                    }
                 }
-                Event::FileSaved(_) => {
-                    self.last_generations.clear();
-                    should_refresh = true;
+                Event::FileSaved(path) => {
+                    if Self::is_config_or_build_file(path) {
+                        need_full_rescan = true;
+                    } else {
+                        changed_paths.push(path.clone());
+                    }
                 }
                 Event::Other { kind, .. } if kind == "settings-changed" => {
-                    self.last_generations.clear();
-                    should_refresh = true;
+                    need_full_rescan = true;
                 }
                 Event::ProjectClosed(root) => {
                     self.scans.remove(root);
                     self.last_generations.remove(root);
+                    self.active_scans.remove(root);
                 }
                 _ => {}
             }
         }
-        if should_refresh && let Some(proj) = self.active_project(ctx) {
-            let _ = self.post_init(&proj, true);
+
+        let Some(proj) = self.active_project(ctx) else {
+            return;
+        };
+        let Ok(root) = proj.root() else {
+            return;
+        };
+        if self.active_scans.contains_key(&root) {
+            // A batched scan is already running; don't compete with it inside handle_events.
+            return;
+        }
+
+        changed_paths.sort();
+        changed_paths.dedup();
+        removed_paths.sort();
+        removed_paths.dedup();
+
+        let total_delta = changed_paths.len() + removed_paths.len();
+        if !need_full_rescan
+            && total_delta > 0
+            && total_delta <= MAX_INCREMENTAL_FILES
+            && self.apply_incremental_file_updates(&proj, &root, &changed_paths, &removed_paths)
+        {
+            return;
+        }
+
+        if need_full_rescan || total_delta > MAX_INCREMENTAL_FILES {
+            self.last_generations.remove(&root);
+            self.active_scans.remove(&root);
+            // Ask the WebView to drive a safe batched rescan instead of running a huge scan
+            // synchronously inside handle_events (which would trip the 5B fuel limit).
+            let _ = host::post_view_message(VIEW_ID, r#"{"op":"rescanNeeded"}"#);
         }
     }
 }
@@ -372,13 +694,23 @@ impl Views for RestfulBox {
         match op {
             "ready" => {
                 if let Some(proj) = self.active_project(ctx) {
-                    self.post_init(&proj, false)?;
-                    self.pending_select_id = None;
+                    self.start_or_step_view_scan(&proj, false)?;
+                    if let Ok(root) = proj.root() && !self.active_scans.contains_key(&root) {
+                        self.pending_select_id = None;
+                    }
                 }
             }
             "refresh" => {
                 if let Some(proj) = self.active_project(ctx) {
-                    self.post_init(&proj, true)?;
+                    self.start_or_step_view_scan(&proj, true)?;
+                }
+            }
+            "scanNext" => {
+                if let Some(proj) = self.active_project(ctx) {
+                    self.step_active_scan(&proj)?;
+                    if let Ok(root) = proj.root() && !self.active_scans.contains_key(&root) {
+                        self.pending_select_id = None;
+                    }
                 }
             }
             "openLocation" => {
@@ -856,5 +1188,68 @@ public class CallBlacklistSetController {
             resolve_openapi_operation_url(&doc3, "/api/ping", "get"),
             "https://dev.example.com/api/ping"
         );
+    }
+
+    #[test]
+    fn batched_scan_handles_large_repo_and_lazy_dtos() {
+        let host = MockHost::install();
+        host.set_project_root(Some("/big"));
+        host.add_file("/big/pom.xml", "<project><artifactId>big-svc</artifactId></project>");
+        host.add_file(
+            "/big/src/main/profiles/dev/application.yml",
+            "server:\n  port: 9090\n  servlet:\n    context-path: /dev-ctx/\n",
+        );
+        host.add_file(
+            "/big/src/main/profiles/local/application.yml",
+            "server:\n  port: 8081\n  servlet:\n    context-path: /scm-service-web/\n",
+        );
+        host.add_file(
+            "/big/src/main/java/com/demo/dto/OrderReq.java",
+            "package com.demo.dto;\npublic class OrderReq { private String orderNo; private Integer qty; }\n",
+        );
+        host.add_file(
+            "/big/src/main/java/com/demo/controller/OrderController.java",
+            "package com.demo.controller;\nimport com.demo.dto.OrderReq;\n@RestController\n@RequestMapping(\"/v1/order\")\npublic class OrderController {\n    @PostMapping(\"/create\")\n    public String create(@RequestBody OrderReq req) { return \"ok\"; }\n}\n",
+        );
+        for i in 0..420 {
+            host.add_file(
+                &format!("/big/src/main/java/com/demo/service/NoiseService{i}.java"),
+                &format!("package com.demo.service;\npublic class NoiseService{i} {{ private String x; }}\n"),
+            );
+        }
+
+        let mut plugin = RestfulBox::default();
+        plugin
+            .handle(VIEW_ID, ViewEvent::Message(r#"{"op":"ready"}"#.into()), &host.invocation())
+            .unwrap();
+
+        let mut saw_progress = false;
+        let mut init_msg: Option<Value> = None;
+        for _ in 0..10 {
+            let last_raw = host.view_messages().last().unwrap().1.clone();
+            let last: Value = serde_json::from_str(&last_raw).unwrap();
+            match last["op"].as_str() {
+                Some("scanProgress") => {
+                    saw_progress = true;
+                    plugin
+                        .handle(VIEW_ID, ViewEvent::Message(r#"{"op":"scanNext"}"#.into()), &host.invocation())
+                        .unwrap();
+                }
+                Some("init") => {
+                    init_msg = Some(last);
+                    break;
+                }
+                other => panic!("unexpected op: {other:?}"),
+            }
+        }
+
+        assert!(saw_progress, "expected multi-batch scanProgress for >200 files");
+        let init = init_msg.expect("expected final init payload");
+        assert_eq!(init["defaultBaseUrl"], "http://localhost:8081/scm-service-web");
+        let eps = init["scan"]["endpoints"].as_array().unwrap();
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0]["path"], "/v1/order/create");
+        let body = eps[0]["bodyJson"].as_str().unwrap();
+        assert!(body.contains("orderNo") && body.contains("qty"), "lazy DTO fields missing: {body}");
     }
 }
