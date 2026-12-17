@@ -723,9 +723,22 @@ impl Views for RestfulBox {
             }
             "sendRequest" => {
                 if let Ok(req) = serde_json::from_value::<ProxyRequest>(v) {
-                    let resp = http_client::execute_request(req, Self::request_timeout_ms());
-                    if let Ok(msg) = serde_json::to_string(&resp) {
-                        let _ = host::post_view_message(VIEW_ID, &msg);
+                    let mut resp = http_client::execute_request(req, Self::request_timeout_ms());
+                    if let Ok(msg) = serde_json::to_string(&resp)
+                        && host::post_view_message(VIEW_ID, &msg).is_err()
+                    {
+                        // Fallback if JSON-escaped body exceeded OpenIDEA's 8 MiB view message cap.
+                        let mut limit = resp.body.len().min(512 * 1024);
+                        while limit > 0 && !resp.body.is_char_boundary(limit) {
+                            limit -= 1;
+                        }
+                        resp.body.truncate(limit);
+                        resp.body.push_str(
+                            "\n\n/* [RestfulBox] 响应消息转义后超过面板传输上限，已自动裁剪展示前 512 KiB。 */",
+                        );
+                        if let Ok(smaller) = serde_json::to_string(&resp) {
+                            let _ = host::post_view_message(VIEW_ID, &smaller);
+                        }
                     }
                 }
             }
