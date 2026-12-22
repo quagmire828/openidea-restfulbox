@@ -267,7 +267,7 @@ impl RestfulBox {
     }
 
     fn scan_cache_key(root: &str) -> String {
-        format!("restfulbox:scan:v4:{root}")
+        format!("restfulbox:scan:v5:{root}")
     }
 
     fn load_scan_cache(root: &str) -> Option<(u64, ProjectScanResult)> {

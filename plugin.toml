@@ -1,11 +1,11 @@
 id = "yunmx.restfulbox"
 name = "RestfulBox"
-version = "0.1.9"
+version = "0.1.10"
 description = "RestfulBox for OpenIDEA：右侧模块接口树与内置 HTTP 调试客户端 + 随处搜索「接口」Tab（支持 Spring MVC / OpenFeign / JAX-RS、注释提取与多环境调试）。"
 authors = ["yunmx"]
 homepage = "https://github.com/yunmx/openidea-restfulbox"
 license = "Apache-2.0"
-change-notes = "0.1.9 — 响应体超过 2 MiB 时显示提示条并支持一键「导出完整响应」到本地文件（最高支持 64 MiB 分块无损导出，兼容 JSON/文本/二进制响应），响应工具栏同时新增「导出」入口并优化字节大小展示。"
+change-notes = "0.1.10 — 修复注解字符串中含未闭合括号/花括号（如 @ApiOperation(\"...,type = {(分包1...)\")、@Api(tags={\"...(进度\"})）导致后续整文件接口全部漏扫的解析 Bug，并支持注解与 class/方法同行声明；升级缓存版本自动重扫补齐漏扫接口。"
 categories = ["frameworks", "tools"]
 engines.openidea = "^1.22"
 wasm = "dist/plugin.wasm"

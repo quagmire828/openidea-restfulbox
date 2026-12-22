@@ -368,18 +368,37 @@ pub fn scan_files(
 pub(super) fn brace_delta(line: &str) -> i32 {
     let mut delta = 0i32;
     let mut in_str = false;
-    let mut prev = '\0';
-    for ch in line.chars() {
-        if ch == '"' && prev != '\\' {
+    let mut in_char = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if (in_str || in_char) && b == b'\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if !in_str && !in_char && b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+            break;
+        }
+        if !in_char && b == b'"' {
             in_str = !in_str;
-        } else if !in_str {
-            if ch == '{' {
+        } else if !in_str && b == b'\'' {
+            in_char = !in_char;
+        } else if !in_str && !in_char {
+            if b == b'{' {
                 delta += 1;
-            } else if ch == '}' {
+            } else if b == b'}' {
                 delta -= 1;
             }
         }
-        prev = ch;
+        idx += 1;
     }
     delta
 }
@@ -452,6 +471,34 @@ where
     while i < lines.len() {
         let trimmed = lines[i].trim();
         if trimmed.starts_with('@') {
+            if let Some((ann_part, code_tail)) = split_inline_annotations_and_code(trimmed) {
+                let ann_list = parse_annotations_from_buf(ann_part);
+                if has_mapping_annotation(&ann_list) && !is_class_or_interface_decl(code_tail) {
+                    let (sig, sig_end, _, _, _) = read_method_signature_with_first(lines, i, code_tail);
+                    if let Some(p1) = sig.find('(') {
+                        let end = skip_paren_group(sig.as_bytes(), p1);
+                        if end > p1 + 1 && sig.as_bytes()[end - 1] == b')' {
+                            for raw_param in split_top_level(&sig[p1 + 1..end - 1], ',') {
+                                let param = raw_param.trim();
+                                if param.is_empty() {
+                                    continue;
+                                }
+                                let clean_decl = strip_param_annotations(param);
+                                if let Some((ty, _)) = parse_param_type_and_name(&clean_decl)
+                                    && (param.contains("@RequestBody")
+                                        || (!is_simple_scalar(&ty) && is_simple_scalar_or_query_dto(&ty)))
+                                {
+                                    dto_index.ensure_type_loaded(&ty, &ctrl_imports, 0, read_by_stem);
+                                }
+                            }
+                        }
+                    }
+                    i = sig_end + 1;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             let (ann_list, next_i) = read_annotations_from(lines, i);
             if has_mapping_annotation(&ann_list) && next_i < lines.len() {
                 if is_class_or_interface_decl(lines[next_i].trim()) {
@@ -573,15 +620,21 @@ fn parse_source_endpoints_core(
             continue;
         }
 
+        let mut effective_trimmed = trimmed;
         if trimmed.starts_with('@') {
-            let (ann_list, next_i) = read_annotations_from(&lines, i);
-            pending_annotations.extend(ann_list);
-            i = next_i;
-            continue;
+            if let Some((ann_part, code_tail)) = split_inline_annotations_and_code(trimmed) {
+                pending_annotations.extend(parse_annotations_from_buf(ann_part));
+                effective_trimmed = code_tail;
+            } else {
+                let (ann_list, next_i) = read_annotations_from(&lines, i);
+                pending_annotations.extend(ann_list);
+                i = next_i;
+                continue;
+            }
         }
 
-        if class_depth.is_none() && is_class_or_interface_decl(trimmed) {
-            if let Some(cname) = extract_declared_type_name(trimmed) {
+        if class_depth.is_none() && is_class_or_interface_decl(effective_trimmed) {
+            if let Some(cname) = extract_declared_type_name(effective_trimmed) {
                 class_name = cname;
             }
             class_summary = resolve_summary(&pending_annotations, &pending_comments, true);
@@ -589,11 +642,11 @@ fn parse_source_endpoints_core(
             class_prefixes = prefixes;
             class_is_endpoint_container = is_container;
             class_framework = fw;
-            class_depth = Some(brace_depth + brace_delta(trimmed));
+            class_depth = Some(brace_depth + brace_delta(effective_trimmed));
 
             pending_annotations.clear();
             pending_comments.clear();
-            brace_depth += brace_delta(trimmed);
+            brace_depth += brace_delta(effective_trimmed);
             i += 1;
             continue;
         }
@@ -605,7 +658,7 @@ fn parse_source_endpoints_core(
             let mappings = resolve_method_annotations(&pending_annotations, &constants, &class_framework);
             if !mappings.is_empty() && (class_is_endpoint_container || has_mapping_annotation(&pending_annotations)) {
                 let (sig_text, sig_end_i, method_line, method_col, method_name) =
-                    read_method_signature(&lines, i);
+                    read_method_signature_with_first(&lines, i, effective_trimmed);
                 let summary = resolve_summary(&pending_annotations, &pending_comments, false);
                 let (path_params, query_params, headers, body_json, content_type) =
                     extract_method_params(&sig_text, dto_index, &ctrl_imports);
@@ -640,19 +693,22 @@ fn parse_source_endpoints_core(
 
                 pending_annotations.clear();
                 pending_comments.clear();
-                for l in &lines[i..=sig_end_i] {
-                    brace_depth += brace_delta(l);
+                brace_depth += brace_delta(effective_trimmed);
+                if sig_end_i > i {
+                    for l in &lines[i + 1..=sig_end_i] {
+                        brace_depth += brace_delta(l);
+                    }
                 }
                 i = sig_end_i + 1;
                 continue;
             }
         }
 
-        if !trimmed.starts_with("package ") && !trimmed.starts_with("import ") {
+        if !effective_trimmed.starts_with("package ") && !effective_trimmed.starts_with("import ") {
             pending_annotations.clear();
             pending_comments.clear();
         }
-        brace_depth += brace_delta(trimmed);
+        brace_depth += brace_delta(effective_trimmed);
         if let Some(cd) = class_depth
             && brace_depth < cd
         {
@@ -744,39 +800,90 @@ fn skip_paren_group(bytes: &[u8], start: usize) -> usize {
     i
 }
 
-fn read_annotations_from(lines: &[&str], start: usize) -> (Vec<AnnotationInfo>, usize) {
-    let mut buf = String::new();
-    let mut i = start;
-    let mut paren_depth = 0i32;
-    let mut brace_depth = 0i32;
+/// If a line begins with one or more complete `@Annotation(...)` tokens followed by
+/// non-comment Java/Kotlin code on the same line (e.g. `@GetMapping("/a") public void a() {`),
+/// splits it into `(annotations_prefix, trailing_code)`.
+fn split_inline_annotations_and_code(trimmed: &str) -> Option<(&str, &str)> {
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    let mut seen_ann = false;
+    while pos < bytes.len() && bytes[pos] == b'@' {
+        seen_ann = true;
+        pos += 1;
+        let name_start = pos;
+        while pos < bytes.len()
+            && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_' || bytes[pos] == b'.')
+        {
+            pos += 1;
+        }
+        if pos == name_start {
+            return None;
+        }
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b'(' {
+            let end = skip_paren_group(bytes, pos);
+            if end <= pos + 1 || bytes[end - 1] != b')' {
+                // Multi-line annotation; let `read_annotations_from` handle it.
+                return None;
+            }
+            pos = end;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+        }
+    }
+    if !seen_ann {
+        return None;
+    }
+    let rest = trimmed[pos..].trim();
+    if rest.is_empty() || rest.starts_with("//") || rest.starts_with("/*") {
+        None
+    } else {
+        Some((&trimmed[..pos], rest))
+    }
+}
 
-    while i < lines.len() {
-        let t = lines[i].trim();
-        if i > start && paren_depth == 0 && brace_depth == 0 && !t.starts_with('@') {
+fn update_depths_ignoring_literals(line: &str, paren_depth: &mut i32, brace_depth: &mut i32) {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut escaped = false;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if (in_str || in_char) && b == b'\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if !in_str && !in_char && b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
             break;
         }
-        if !buf.is_empty() {
-            buf.push(' ');
-        }
-        buf.push_str(t);
-        for ch in t.chars() {
-            match ch {
-                '(' => paren_depth += 1,
-                ')' => paren_depth = (paren_depth - 1).max(0),
-                '{' => brace_depth += 1,
-                '}' => brace_depth = (brace_depth - 1).max(0),
+        if !in_char && b == b'"' {
+            in_str = !in_str;
+        } else if !in_str && b == b'\'' {
+            in_char = !in_char;
+        } else if !in_str && !in_char {
+            match b {
+                b'(' => *paren_depth += 1,
+                b')' => *paren_depth = (*paren_depth - 1).max(0),
+                b'{' => *brace_depth += 1,
+                b'}' => *brace_depth = (*brace_depth - 1).max(0),
                 _ => {}
             }
         }
-        i += 1;
-        if paren_depth == 0 && brace_depth == 0 {
-            if i < lines.len() && lines[i].trim().starts_with('@') {
-                continue;
-            }
-            break;
-        }
+        idx += 1;
     }
+}
 
+fn parse_annotations_from_buf(buf: &str) -> Vec<AnnotationInfo> {
     let mut result = Vec::new();
     let bytes = buf.as_bytes();
     let mut pos = 0usize;
@@ -809,8 +916,41 @@ fn read_annotations_from(lines: &[&str], start: usize) -> (Vec<AnnotationInfo>, 
             pos += 1;
         }
     }
+    result
+}
 
-    (result, i)
+fn read_annotations_from(lines: &[&str], start: usize) -> (Vec<AnnotationInfo>, usize) {
+    let mut buf = String::new();
+    let mut i = start;
+    let mut paren_depth = 0i32;
+    let mut brace_depth = 0i32;
+
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if i > start && paren_depth == 0 && brace_depth == 0 && !t.starts_with('@') {
+            break;
+        }
+        if i > start && paren_depth == 0 && brace_depth == 0 && split_inline_annotations_and_code(t).is_some() {
+            break;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(t);
+        update_depths_ignoring_literals(t, &mut paren_depth, &mut brace_depth);
+        i += 1;
+        if paren_depth == 0 && brace_depth == 0 {
+            if i < lines.len() {
+                let next_t = lines[i].trim();
+                if next_t.starts_with('@') && split_inline_annotations_and_code(next_t).is_none() {
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    (parse_annotations_from_buf(&buf), i)
 }
 
 pub(super) fn is_class_or_interface_decl(line: &str) -> bool {
@@ -1093,6 +1233,15 @@ fn extract_named_or_default_string(args: &str, keys: &[&str]) -> Option<String> 
 }
 
 fn read_method_signature(lines: &[&str], start: usize) -> (String, usize, u32, u32, String) {
+    let first = lines.get(start).map(|l| l.trim()).unwrap_or("");
+    read_method_signature_with_first(lines, start, first)
+}
+
+fn read_method_signature_with_first(
+    lines: &[&str],
+    start: usize,
+    first_trimmed: &str,
+) -> (String, usize, u32, u32, String) {
     let mut sig = String::new();
     let mut i = start;
     let mut paren_depth = 0i32;
@@ -1102,10 +1251,10 @@ fn read_method_signature(lines: &[&str], start: usize) -> (String, usize, u32, u
 
     while i < lines.len() {
         let raw = lines[i];
-        let t = raw.trim();
-        if !seen_paren && raw.contains('(') {
+        let t = if i == start { first_trimmed } else { raw.trim() };
+        if !seen_paren && t.contains('(') {
             method_line = i as u32;
-            if let Some(name) = extract_method_name_before_paren(raw)
+            if let Some(name) = extract_method_name_before_paren(t)
                 && let Some(byte_pos) = raw.find(&name)
             {
                 method_col = raw[..byte_pos].encode_utf16().count() as u32;
@@ -1116,15 +1265,44 @@ fn read_method_signature(lines: &[&str], start: usize) -> (String, usize, u32, u
         }
         sig.push_str(t);
 
-        for ch in t.chars() {
-            if ch == '(' {
-                seen_paren = true;
-                paren_depth += 1;
-            } else if ch == ')' && seen_paren {
-                paren_depth = (paren_depth - 1).max(0);
+        let bytes = t.as_bytes();
+        let mut in_str = false;
+        let mut in_char = false;
+        let mut escaped = false;
+        let mut has_open_brace_outside_str = false;
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if escaped {
+                escaped = false;
+                idx += 1;
+                continue;
             }
+            if (in_str || in_char) && b == b'\\' {
+                escaped = true;
+                idx += 1;
+                continue;
+            }
+            if !in_str && !in_char && b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+                break;
+            }
+            if !in_char && b == b'"' {
+                in_str = !in_str;
+            } else if !in_str && b == b'\'' {
+                in_char = !in_char;
+            } else if !in_str && !in_char {
+                if b == b'(' {
+                    seen_paren = true;
+                    paren_depth += 1;
+                } else if b == b')' && seen_paren {
+                    paren_depth = (paren_depth - 1).max(0);
+                } else if b == b'{' {
+                    has_open_brace_outside_str = true;
+                }
+            }
+            idx += 1;
         }
-        if seen_paren && paren_depth == 0 && (t.contains('{') || t.ends_with(';')) {
+        if seen_paren && paren_depth == 0 && (has_open_brace_outside_str || t.ends_with(';')) {
             break;
         }
         if i - start >= 20 {
@@ -1710,5 +1888,55 @@ public class InheritController {
         let ep_clean = res.endpoints.iter().find(|e| e.path == "/inherit-clean").unwrap();
         let body_clean: serde_json::Value = serde_json::from_str(ep_clean.body_json.as_ref().unwrap()).unwrap();
         assert!(body_clean["detail"].get("expected").is_some(), "inherited field must resolve even when child has no Item import, got {body_clean}");
+    }
+
+    #[test]
+    fn unbalanced_delimiters_in_annotation_strings_and_inline_annotations_do_not_drop_endpoints() {
+        let open_api = r#"
+package com.demo;
+import org.springframework.web.bind.annotation.*;
+@Api(tags = {"分包结算(进度-完工结算"})
+@RestController
+@RequestMapping("/v1/openApi")
+public class OpenApiController {
+    @PostMapping(value = "/frontCategoryTree/getDetailTree")
+    @ApiOperation(value = "前台类目清单项树型结构获取,type = {(分包1 物料2 机械3 专业4 其他5)")
+    @NoCheckToken
+    public String getDetailTree(@RequestBody String req) {
+        return req;
+    }
+
+    @GetMapping("/categoryTree/info")
+    @ApiOperation(value = "品类详情")
+    @NoCheckToken
+    public String info(@RequestParam("id") Long id) {
+        return "ok";
+    }
+}
+"#;
+        let inline_ctrl = r#"
+package com.demo;
+import org.springframework.web.bind.annotation.*;
+@Slf4j
+@RestController @RequestMapping("/v1/oss") public class OssController {
+    @GetMapping("/policy") @NoCheckToken public String getPolicy() {
+        return "ok";
+    }
+
+    @GetMapping("/export/zip") public void exportZip() {
+    }
+}
+"#;
+        let files = vec![
+            ("/p/src/main/java/com/demo/OpenApiController.java".into(), open_api.into()),
+            ("/p/src/main/java/com/demo/OssController.java".into(), inline_ctrl.into()),
+        ];
+
+        let res = scan_files("/p", "demo", "http://localhost:8080", true, &files);
+        let paths: Vec<String> = res.endpoints.iter().map(|e| format!("{} {}", e.http_method, e.path)).collect();
+        assert!(paths.contains(&"POST /v1/openApi/frontCategoryTree/getDetailTree".to_owned()), "got {paths:?}");
+        assert!(paths.contains(&"GET /v1/openApi/categoryTree/info".to_owned()), "got {paths:?}");
+        assert!(paths.contains(&"GET /v1/oss/policy".to_owned()), "got {paths:?}");
+        assert!(paths.contains(&"GET /v1/oss/export/zip".to_owned()), "got {paths:?}");
     }
 }
