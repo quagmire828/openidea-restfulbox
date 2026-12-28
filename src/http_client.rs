@@ -53,11 +53,19 @@ pub struct ProxyResponse {
     pub can_export: bool,
     pub export_capped: bool,
     pub export_filename: String,
+    pub denied_https_host: Option<String>,
     pub error: Option<String>,
     pub needs_settings_hint: bool,
 }
 
-fn error_response(seq: u64, elapsed_ms: u64, size_bytes: usize, msg: String, needs_settings_hint: bool) -> ProxyResponse {
+fn error_response(
+    seq: u64,
+    elapsed_ms: u64,
+    size_bytes: usize,
+    msg: String,
+    needs_settings_hint: bool,
+    denied_https_host: Option<String>,
+) -> ProxyResponse {
     ProxyResponse {
         op: "httpResponse",
         seq,
@@ -71,6 +79,7 @@ fn error_response(seq: u64, elapsed_ms: u64, size_bytes: usize, msg: String, nee
         can_export: false,
         export_capped: false,
         export_filename: String::new(),
+        denied_https_host,
         error: Some(msg),
         needs_settings_hint,
     }
@@ -80,7 +89,7 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> (ProxyResp
     let url = req.url.trim().to_owned();
     if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
         return (
-            error_response(req.seq, 0, 0, "请输入以 http:// 或 https:// 开头的完整 URL".into(), false),
+            error_response(req.seq, 0, 0, "请输入以 http:// 或 https:// 开头的完整 URL".into(), false, None),
             None,
         );
     }
@@ -107,8 +116,8 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> (ProxyResp
         Ok(s) => s,
         Err(err) => {
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            let (msg, needs_settings) = format_fetch_error(&err, &url);
-            return (error_response(req.seq, elapsed_ms, 0, msg, needs_settings), None);
+            let (msg, needs_settings, denied_host) = format_fetch_error(&err, &url);
+            return (error_response(req.seq, elapsed_ms, 0, msg, needs_settings, denied_host), None);
         }
     };
 
@@ -122,14 +131,21 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> (ProxyResp
         if task.is_cancelled() {
             stream.close();
             let elapsed_ms = start.elapsed().as_millis() as u64;
-            return (error_response(req.seq, elapsed_ms, total_bytes, "请求已取消".into(), false), None);
+            return (error_response(req.seq, elapsed_ms, total_bytes, "请求已取消".into(), false, None), None);
         }
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         if elapsed_ms >= u64::from(timeout) {
             stream.close();
             return (
-                error_response(req.seq, elapsed_ms, total_bytes, format!("读取响应体超时 ({elapsed_ms} ms)"), false),
+                error_response(
+                    req.seq,
+                    elapsed_ms,
+                    total_bytes,
+                    format!("读取响应体超时 ({elapsed_ms} ms)"),
+                    false,
+                    None,
+                ),
                 None,
             );
         }
@@ -158,8 +174,8 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> (ProxyResp
             Err(err) => {
                 stream.close();
                 let elapsed_ms = start.elapsed().as_millis() as u64;
-                let (msg, needs_settings) = format_fetch_error(&err, &url);
-                return (error_response(req.seq, elapsed_ms, total_bytes, msg, needs_settings), None);
+                let (msg, needs_settings, denied_host) = format_fetch_error(&err, &url);
+                return (error_response(req.seq, elapsed_ms, total_bytes, msg, needs_settings, denied_host), None);
             }
         }
     }
@@ -196,6 +212,7 @@ pub fn execute_request(req: ProxyRequest, default_timeout_ms: u32) -> (ProxyResp
         can_export,
         export_capped,
         export_filename,
+        denied_https_host: None,
         error: None,
         needs_settings_hint: false,
     };
@@ -314,25 +331,63 @@ fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
     }
 }
 
-pub(crate) fn format_fetch_error(err: &Error, url: &str) -> (String, bool) {
+pub(crate) fn extract_https_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if trimmed.starts_with("http://") {
+        return None;
+    } else {
+        trimmed
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|s| format!("{s}]"))?
+    } else {
+        host_port.split(':').next().unwrap_or("").to_owned()
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host == "127.0.0.1" || host.contains(char::is_whitespace) {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+pub(crate) fn format_fetch_error(err: &Error, url: &str) -> (String, bool, Option<String>) {
     match err {
         Error::Denied(cap) => {
             if cap.contains("net.http:") && url.starts_with("http://") {
                 (
                     format!(
-                        "OpenIDEA 沙箱限制了非本机的明文 HTTP 请求 ({cap})。\n请点击下方「在设置中授权域名」将目标地址填入插件设置的「自定义服务域名/地址」并保存确认，或改用 https://。"
+                        "OpenIDEA 沙箱限制了非本机的明文 HTTP 请求 ({cap})。\n请点击下方「打开设置授权域名」将目标地址填入插件设置的「自定义服务域名/地址」并保存确认，或改用 https://。"
                     ),
                     true,
+                    None,
+                )
+            } else if let Some(host) = cap.strip_prefix("net:").filter(|h| !h.is_empty() && *h != "ask") {
+                let host_owned = host.to_owned();
+                (
+                    format!(
+                        "网络权限未授予 ({cap})。\nOpenIDEA 安全策略禁止在 WebView 面板内直接弹出域名授权窗。\n请按 Ctrl+Shift+P（或随处搜索）运行命令「RestfulBox: 授权远程 HTTPS 域名」，选择 {host_owned} 并在弹窗中点击「始终允许」后重试。"
+                    ),
+                    false,
+                    Some(host_owned),
                 )
             } else {
                 (
                     format!("网络权限未授予 ({cap})，请在「设置 › 插件 › RestfulBox」中启用网络权限。"),
                     true,
+                    None,
                 )
             }
         }
-        Error::Cancelled => ("请求已取消".into(), false),
-        other => (format!("请求失败: {other}"), false),
+        Error::Cancelled => ("请求已取消".into(), false, None),
+        other => (format!("请求失败: {other}"), false, None),
     }
 }
 
@@ -364,5 +419,11 @@ mod tests {
             suggest_export_filename("http://localhost:8081/scm-service-web/v1/agreementCost/list?a=1", &headers),
             "agreementCost-list-response.json"
         );
+        assert_eq!(
+            extract_https_host("https://API.Example.com:8443/v1/test"),
+            Some("api.example.com".into())
+        );
+        assert_eq!(extract_https_host("api.example.com"), Some("api.example.com".into()));
+        assert_eq!(extract_https_host("http://localhost:8080"), None);
     }
 }

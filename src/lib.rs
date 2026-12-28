@@ -13,7 +13,7 @@ use openidea_plugin::language_features::{Document as ProviderDoc, GutterAction, 
 use openidea_plugin::search::{SearchPage, SearchProvider};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Error, Event, EventKind, Invocation, NotificationLevel, Plugin, Project,
+    Context, Error, Event, EventKind, HttpRequest, Invocation, NotificationLevel, PickItem, Plugin, Project,
     SubscriptionOptions, host, register_plugin,
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ pub struct RestfulBox {
     active_scans: HashMap<String, ActiveScan>,
     pending_select_id: Option<String>,
     last_response_export: Option<CachedResponseExport>,
+    last_denied_https_host: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -470,6 +471,117 @@ impl RestfulBox {
         }
         Self::find_endpoint_at_caret(endpoints, path, line)
     }
+
+    fn collect_https_host_candidates(&self, ctx: &Invocation) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut push_unique = |host: String, desc: String| {
+            if !out.iter().any(|(h, _)| h == &host) {
+                out.push((host, desc));
+            }
+        };
+
+        if let Some(denied) = &self.last_denied_https_host {
+            push_unique(denied.clone(), "刚才被拦截的域名".into());
+        }
+
+        if let Some(proj) = self.active_project(ctx)
+            && let Ok(root) = proj.root()
+            && let Some(saved) = Self::load_saved_state(&root)
+            && let Some(envs) = saved.get("environments").and_then(Value::as_array)
+        {
+            for env in envs {
+                let env_name = env.get("name").and_then(Value::as_str).unwrap_or("环境");
+                if let Some(base_url) = env.get("baseUrl").and_then(Value::as_str)
+                    && let Some(host) = http_client::extract_https_host(base_url)
+                {
+                    push_unique(host, format!("来自环境：{env_name}"));
+                }
+                if let Some(mod_urls) = env.get("moduleBaseUrls").and_then(Value::as_object) {
+                    for (mod_name, url_val) in mod_urls {
+                        if let Some(url_str) = url_val.as_str()
+                            && let Some(host) = http_client::extract_https_host(url_str)
+                        {
+                            push_unique(host, format!("来自环境：{env_name} ({mod_name})"));
+                        }
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    fn run_authorize_host(&mut self, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+        let chosen_host = if let Some(raw) = arg.and_then(http_client::extract_https_host) {
+            raw
+        } else {
+            let candidates = self.collect_https_host_candidates(ctx);
+            let selected = if candidates.is_empty() {
+                Some("__custom__".to_owned())
+            } else {
+                let mut items: Vec<PickItem> = candidates
+                    .into_iter()
+                    .map(|(h, desc)| PickItem::new(&h, &h).description(&desc))
+                    .collect();
+                items.push(
+                    PickItem::new("__custom__", "手动输入其他 HTTPS 域名...")
+                        .description("例如 api.example.com 或 https://api.example.com"),
+                );
+                host::pick("选择要授权的 HTTPS 域名（将触发 OpenIDEA 官方权限弹窗）", &items)?
+            };
+
+            let Some(choice) = selected else {
+                return Ok(None);
+            };
+            if choice == "__custom__" {
+                let Some(raw) = host::input("输入要授权的 HTTPS 域名或 URL", None)? else {
+                    return Ok(None);
+                };
+                http_client::extract_https_host(&raw)
+                    .ok_or_else(|| Error::Invalid("请输入有效的非本机 HTTPS 域名（如 api.example.com）".into()))?
+            } else {
+                choice
+            }
+        };
+
+        let probe_url = format!("https://{chosen_host}/");
+        let _task = host::begin_task(&format!("RestfulBox: 授权 {chosen_host}"), true);
+        let probe = HttpRequest {
+            method: "HEAD".into(),
+            url: probe_url,
+            headers: vec![],
+            body: None,
+            timeout_ms: Some(10_000),
+        };
+        match host::fetch(&probe) {
+            Ok(_) => {
+                if self.last_denied_https_host.as_deref() == Some(chosen_host.as_str()) {
+                    self.last_denied_https_host = None;
+                }
+                let msg = format!("域名 {chosen_host} 已授权，现在可在 RestfulBox 面板中直接发请求。");
+                host::notify(NotificationLevel::Info, "RestfulBox", &msg);
+                Ok(Some(msg))
+            }
+            Err(Error::Denied(cap)) => {
+                let msg = format!(
+                    "未能授权 {chosen_host} ({cap})：请确认插件权限已勾选 net:ask，并在弹窗中点击「始终允许」。"
+                );
+                host::notify(NotificationLevel::Warning, "RestfulBox", &msg);
+                Ok(Some(msg))
+            }
+            Err(Error::Cancelled) => Ok(None),
+            Err(err) => {
+                if self.last_denied_https_host.as_deref() == Some(chosen_host.as_str()) {
+                    self.last_denied_https_host = None;
+                }
+                let msg = format!(
+                    "已触发 {chosen_host} 授权流程（探测返回：{err}）。若已在弹窗中允许，现在可直接发请求。"
+                );
+                host::notify(NotificationLevel::Info, "RestfulBox", &msg);
+                Ok(Some(msg))
+            }
+        }
+    }
 }
 
 impl Plugin for RestfulBox {
@@ -585,6 +697,7 @@ impl Plugin for RestfulBox {
                 host::notify(NotificationLevel::Info, "RestfulBox", &format!("已复制 URL: {url}"));
                 Ok(None)
             }
+            "authorize-host" => self.run_authorize_host(ctx, arg),
             _ => Err(Error::NotFound(format!("unknown command: {id}"))),
         }
     }
@@ -726,6 +839,9 @@ impl Views for RestfulBox {
                 if let Ok(req) = serde_json::from_value::<ProxyRequest>(v) {
                     let (mut resp, cached_export) =
                         http_client::execute_request(req, Self::request_timeout_ms());
+                    if let Some(denied_host) = &resp.denied_https_host {
+                        self.last_denied_https_host = Some(denied_host.clone());
+                    }
                     self.last_response_export = cached_export;
                     if let Ok(msg) = serde_json::to_string(&resp)
                         && host::post_view_message(VIEW_ID, &msg).is_err()
