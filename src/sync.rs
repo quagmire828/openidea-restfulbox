@@ -231,7 +231,7 @@ pub fn execute_sync(
             parse_sync_http_response(req.platform, status, synced_count, &text)
         }
         Err(err) => {
-            let (msg, needs_settings) = format_fetch_error(&err, &target_url);
+            let (msg, needs_settings, _) = format_fetch_error(&err, &target_url);
             SyncResponse {
                 op: "syncResult",
                 ok: false,
