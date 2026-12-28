@@ -1,11 +1,11 @@
 id = "yunmx.restfulbox"
 name = "RestfulBox"
-version = "0.1.11"
+version = "0.1.12"
 description = "RestfulBox for OpenIDEA：右侧模块接口树与内置 HTTP 调试客户端 + 随处搜索「接口」Tab（支持 Spring MVC / OpenFeign / JAX-RS、注释提取与多环境调试）。"
 authors = ["yunmx"]
 homepage = "https://github.com/yunmx/openidea-restfulbox"
 license = "Apache-2.0"
-change-notes = "0.1.11 — 新增命令「RestfulBox: 授权远程 HTTPS 域名」以在用户触发命令上下文中拉起 OpenIDEA 官方 net:ask 域名授权弹窗（解决 WebView 内直接发 HTTPS 请求无法触发 net:ask 的问题），并移除 plugin.toml 中与 net.http:setting:customHost 冲突的 net:setting:customHost 声明。"
+change-notes = "0.1.12 — 响应结果区新增全文搜索栏（支持工具栏「搜索」按钮及 Ctrl+F 唤起、命中计数、高亮区分当前项、Enter/Shift+Enter 上下跳转、Aa 区分大小写、Body/Headers 双视图通用，并对超大响应做防抖与高亮节点上限保护）。"
 categories = ["frameworks", "tools"]
 engines.openidea = "^1.22"
 wasm = "dist/plugin.wasm"

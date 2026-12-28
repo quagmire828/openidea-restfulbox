@@ -496,22 +496,184 @@
     }
   }
 
+  const RESP_SEARCH_MAX_MARKS = 1000;
+  const RESP_SEARCH_MAX_COUNT = 50000;
+  const respSearch = {
+    open: false,
+    query: "",
+    dirty: false,
+    caseSensitive: false,
+    plainText: "",
+    marks: [],
+    totalMatches: 0,
+    totalCapped: false,
+    currentIdx: -1,
+    timer: null,
+  };
+
+  function updateRespSearchCount() {
+    const lbl = el("resp-search-count");
+    if (!lbl) return;
+    lbl.classList.remove("is-none");
+    lbl.title = "";
+    if (!respSearch.query) {
+      lbl.textContent = "";
+      return;
+    }
+    if (respSearch.totalMatches === 0) {
+      lbl.textContent = "0 / 0";
+      lbl.classList.add("is-none");
+      return;
+    }
+    const cur = respSearch.currentIdx + 1;
+    if (respSearch.totalMatches > respSearch.marks.length) {
+      const totalLabel = respSearch.totalCapped ? `${RESP_SEARCH_MAX_COUNT}+` : String(respSearch.totalMatches);
+      lbl.textContent = `${cur} / ${respSearch.marks.length} (共 ${totalLabel})`;
+      lbl.title = `命中过多，仅高亮前 ${RESP_SEARCH_MAX_MARKS} 处，输入更精确关键字可定位全部`;
+    } else {
+      lbl.textContent = `${cur} / ${respSearch.marks.length}`;
+    }
+  }
+
+  function applyRespSearchHighlight(keepCurrentScroll = false) {
+    respSearch.dirty = false;
+    const pre = el("resp-output");
+    if (!pre) return;
+    const text = respSearch.plainText || "";
+    const query = respSearch.open ? respSearch.query : "";
+    respSearch.marks = [];
+    respSearch.totalMatches = 0;
+    respSearch.totalCapped = false;
+    respSearch.currentIdx = -1;
+
+    if (!query || !text) {
+      pre.textContent = text;
+      updateRespSearchCount();
+      return;
+    }
+
+    const haystack = respSearch.caseSensitive ? text : text.toLowerCase();
+    const needle = respSearch.caseSensitive ? query : query.toLowerCase();
+    const qLen = needle.length;
+    if (qLen === 0) {
+      pre.textContent = text;
+      updateRespSearchCount();
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    const marks = [];
+    let pos = 0;
+    let lastAppend = 0;
+    let total = 0;
+    let capped = false;
+
+    while (pos <= haystack.length - qLen) {
+      const hit = haystack.indexOf(needle, pos);
+      if (hit === -1) break;
+      total += 1;
+      if (marks.length < RESP_SEARCH_MAX_MARKS) {
+        if (hit > lastAppend) {
+          frag.appendChild(document.createTextNode(text.slice(lastAppend, hit)));
+        }
+        const mark = document.createElement("mark");
+        mark.className = "rb-resp-mark";
+        mark.textContent = text.slice(hit, hit + qLen);
+        frag.appendChild(mark);
+        marks.push(mark);
+        lastAppend = hit + qLen;
+      }
+      pos = hit + qLen;
+      if (total >= RESP_SEARCH_MAX_COUNT) {
+        capped = true;
+        break;
+      }
+    }
+
+    if (lastAppend < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(lastAppend)));
+    }
+
+    pre.replaceChildren(frag);
+    respSearch.marks = marks;
+    respSearch.totalMatches = total;
+    respSearch.totalCapped = capped;
+
+    if (marks.length > 0) {
+      respSearch.currentIdx = 0;
+      marks[0].classList.add("current");
+      if (!keepCurrentScroll) {
+        marks[0].scrollIntoView({ block: "center", inline: "nearest" });
+      }
+    }
+    updateRespSearchCount();
+  }
+
+  function jumpRespMatch(delta) {
+    const marks = respSearch.marks;
+    if (!marks.length) return;
+    if (respSearch.currentIdx >= 0 && respSearch.currentIdx < marks.length) {
+      marks[respSearch.currentIdx].classList.remove("current");
+    }
+    const next = (respSearch.currentIdx + delta + marks.length) % marks.length;
+    respSearch.currentIdx = next;
+    marks[next].classList.add("current");
+    marks[next].scrollIntoView({ block: "center", inline: "nearest" });
+    updateRespSearchCount();
+  }
+
+  function openRespSearch(prefillSelection = false) {
+    const bar = el("resp-search-bar");
+    const inp = el("resp-search-input");
+    if (!bar || !inp) return;
+    respSearch.open = true;
+    bar.classList.remove("hidden");
+    if (prefillSelection) {
+      const sel = window.getSelection ? String(window.getSelection() || "").trim() : "";
+      if (sel && sel.length <= 120 && !sel.includes("\n")) {
+        inp.value = sel;
+        respSearch.query = sel;
+        applyRespSearchHighlight(false);
+      }
+    }
+    inp.focus();
+    inp.select();
+  }
+
+  function closeRespSearch() {
+    const bar = el("resp-search-bar");
+    if (!respSearch.open) return;
+    respSearch.open = false;
+    if (bar) bar.classList.add("hidden");
+    clearTimeout(respSearch.timer);
+    applyRespSearchHighlight(true);
+  }
+
   function renderResponseContent() {
     const resp = state.lastResponse;
     if (!resp) return;
+    let text = "";
     if (resp.error) {
-      el("resp-output").textContent = resp.error;
-      return;
+      text = resp.error;
+    } else if (state.respViewMode === "headers") {
+      text = (resp.headers || []).map(([k, v]) => `${k}: ${v}`).join("\n") || "(无响应头)";
+    } else {
+      try {
+        const parsed = JSON.parse(resp.body);
+        text = JSON.stringify(parsed, null, 2);
+      } catch (_) {
+        text = resp.body || "(空响应体)";
+      }
     }
-    if (state.respViewMode === "headers") {
-      el("resp-output").textContent = (resp.headers || []).map(([k, v]) => `${k}: ${v}`).join("\n") || "(无响应头)";
-      return;
-    }
-    try {
-      const parsed = JSON.parse(resp.body);
-      el("resp-output").textContent = JSON.stringify(parsed, null, 2);
-    } catch (_) {
-      el("resp-output").textContent = resp.body || "(空响应体)";
+    respSearch.plainText = text;
+    if (respSearch.open && respSearch.query) {
+      applyRespSearchHighlight(false);
+    } else {
+      el("resp-output").textContent = text;
+      respSearch.marks = [];
+      respSearch.totalMatches = 0;
+      respSearch.currentIdx = -1;
+      updateRespSearchCount();
     }
   }
 
@@ -616,8 +778,55 @@
     renderResponseContent();
   });
   el("btn-copy-resp").addEventListener("click", () => {
-    if (el("resp-output").textContent) copyTextToClipboard(el("resp-output").textContent);
+    const text = respSearch.plainText || el("resp-output").textContent;
+    if (text) copyTextToClipboard(text, () => showToast("已复制响应内容"));
   });
+  const btnRespSearch = el("btn-resp-search");
+  if (btnRespSearch) {
+    btnRespSearch.addEventListener("click", () => {
+      if (respSearch.open) closeRespSearch();
+      else openRespSearch(true);
+    });
+  }
+  const respSearchInput = el("resp-search-input");
+  if (respSearchInput) {
+    respSearchInput.addEventListener("input", () => {
+      respSearch.query = respSearchInput.value;
+      respSearch.dirty = true;
+      clearTimeout(respSearch.timer);
+      respSearch.timer = setTimeout(() => applyRespSearchHighlight(false), 120);
+    });
+    respSearchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        clearTimeout(respSearch.timer);
+        if (respSearch.dirty || respSearch.query !== respSearchInput.value) {
+          respSearch.query = respSearchInput.value;
+          applyRespSearchHighlight(false);
+        } else {
+          jumpRespMatch(e.shiftKey ? -1 : 1);
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRespSearch();
+      }
+    });
+  }
+  const btnRespSearchCase = el("btn-resp-search-case");
+  if (btnRespSearchCase) {
+    btnRespSearchCase.addEventListener("click", () => {
+      respSearch.caseSensitive = !respSearch.caseSensitive;
+      btnRespSearchCase.classList.toggle("active", respSearch.caseSensitive);
+      applyRespSearchHighlight(false);
+    });
+  }
+  const btnRespSearchPrev = el("btn-resp-search-prev");
+  if (btnRespSearchPrev) btnRespSearchPrev.addEventListener("click", () => jumpRespMatch(-1));
+  const btnRespSearchNext = el("btn-resp-search-next");
+  if (btnRespSearchNext) btnRespSearchNext.addEventListener("click", () => jumpRespMatch(1));
+  const btnRespSearchClose = el("btn-resp-search-close");
+  if (btnRespSearchClose) btnRespSearchClose.addEventListener("click", closeRespSearch);
   const btnExportResp = el("btn-export-resp");
   if (btnExportResp) btnExportResp.addEventListener("click", startExportResponse);
   const btnExportFullResp = el("btn-export-full-resp");
@@ -629,12 +838,22 @@
   });
 
   document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      const respPanel = el("panel-response");
+      if (respPanel && respPanel.classList.contains("active")) {
+        e.preventDefault();
+        openRespSearch(true);
+        return;
+      }
+    }
     if (e.key === "Escape") {
       RB.hideContextMenu();
       el("export-modal").classList.add("hidden");
       el("sync-modal").classList.add("hidden");
       if (!el("settings-modal").classList.contains("hidden")) {
         RB.closeSettingsModal(true);
+      } else if (respSearch.open) {
+        closeRespSearch();
       }
     }
   });

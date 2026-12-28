@@ -151,6 +151,7 @@
               <span id="resp-time" class="rb-muted"></span>
               <span id="resp-size" class="rb-muted"></span>
               <div class="rb-resp-actions">
+                <button id="btn-resp-search" class="rb-btn-link" title="搜索响应内容 (Ctrl+F)">搜索</button>
                 <button id="btn-resp-mode" class="rb-btn-link">Headers</button>
                 <button id="btn-export-resp" class="rb-btn-link hidden" title="导出完整响应到本地文件">导出</button>
                 <button id="btn-copy-resp" class="rb-btn-link">复制</button>
@@ -163,6 +164,14 @@
             <div id="resp-truncated-banner" class="rb-banner hidden">
               <span id="resp-truncated-text"></span>
               <button id="btn-export-full-resp" class="rb-btn-sm">导出完整响应</button>
+            </div>
+            <div id="resp-search-bar" class="rb-resp-search-bar hidden">
+              <input id="resp-search-input" class="rb-resp-search-input" type="text" placeholder="搜索响应内容... (Enter 下一个 / Shift+Enter 上一个)" />
+              <span id="resp-search-count" class="rb-resp-search-count"></span>
+              <button id="btn-resp-search-case" class="rb-resp-search-toggle" type="button" title="区分大小写">Aa</button>
+              <button id="btn-resp-search-prev" class="rb-icon-btn" type="button" title="上一个 (Shift+Enter)">↑</button>
+              <button id="btn-resp-search-next" class="rb-icon-btn" type="button" title="下一个 (Enter)">↓</button>
+              <button id="btn-resp-search-close" class="rb-icon-btn" type="button" title="关闭 (Esc)">×</button>
             </div>
             <pre id="resp-output" class="rb-resp-pre">点击 Send 发送请求后，响应结果将显示在这里。</pre>
           </div>
